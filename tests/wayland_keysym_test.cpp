@@ -1,4 +1,7 @@
 #include "wayland_test_harness.hpp"
+#include "xdg-output-unstable-v1-server-protocol.h"
+
+#include <cmath>
 
 bool failKeymapWrite = false;
 int keymapWriteAttempts = 0;
@@ -11,31 +14,130 @@ extern "C" int __wrap_ftruncate(int fd, off_t size) {
   }
   return __real_ftruncate(fd, size);
 }
+namespace {
+struct Output {
+  int x, y, width, height, scale, transform;
+  wl_global* global = nullptr;
+};
+
+void bindOutput(wl_client* client, void* data, uint32_t version, uint32_t id) {
+  auto* output = static_cast<Output*>(data);
+  auto* resource = wl_resource_create(client, &wl_output_interface, version, id);
+  static const struct wl_output_interface impl = {destroy};
+  wl_resource_set_implementation(resource, &impl, data, nullptr);
+  wl_output_send_geometry(resource, output->x, output->y, 0, 0, 0,
+                          "test", "output", output->transform);
+  wl_output_send_mode(resource, WL_OUTPUT_MODE_CURRENT, output->width, output->height, 60000);
+  if (version >= 2) {
+    wl_output_send_scale(resource, output->scale);
+    wl_output_send_done(resource);
+  }
+}
+
+void getLogicalOutput(wl_client* client, wl_resource*, uint32_t id, wl_resource* output) {
+  auto* resource = wl_resource_create(client, &zxdg_output_v1_interface, 3, id);
+  static const struct zxdg_output_v1_interface impl = {destroy};
+  wl_resource_set_implementation(resource, &impl, nullptr, nullptr);
+  const auto* geometry = static_cast<const Output*>(wl_resource_get_user_data(output));
+  check(geometry->x == -1600, "logical output requested for the v4 output");
+  zxdg_output_v1_send_logical_position(resource, -1600, -100);
+  zxdg_output_v1_send_logical_size(resource, 1600, 900);
+  wl_output_send_done(output);
+}
+
+void bindOutputManager(wl_client* client, void*, uint32_t version, uint32_t id) {
+  auto* resource = wl_resource_create(client, &zxdg_output_manager_v1_interface, version, id);
+  static const struct zxdg_output_manager_v1_interface impl = {destroy, getLogicalOutput};
+  wl_resource_set_implementation(resource, &impl, nullptr, nullptr);
+}
+
+wl_client* rejectKeyboardFor = nullptr;
+
+void createTestKeyboard(wl_client* client, wl_resource* manager, wl_resource* seat, uint32_t id) {
+  if (client == rejectKeyboardFor)
+    wl_resource_post_error(manager, 0, "test refused virtual keyboard");
+  else
+    newKeyboard(client, manager, seat, id);
+}
+
+void bindTestKeyboard(wl_client* client, void*, uint32_t version, uint32_t id) {
+  auto* manager = wl_resource_create(client, &zwp_virtual_keyboard_manager_v1_interface, version, id);
+  static const struct zwp_virtual_keyboard_manager_v1_interface impl = {createTestKeyboard};
+  wl_resource_set_implementation(manager, &impl, nullptr, nullptr);
+}
+
+struct ServerControl {
+  wl_display* display;
+  wl_client* client;
+  wl_global* left;
+};
+
+int controlServer(int fd, uint32_t, void* data) {
+  auto& control = *static_cast<ServerControl*>(data);
+  char action;
+  if (read(fd, &action, 1) != 1)
+    return 0;
+  if (action == 'r')
+    wl_global_destroy(control.left);
+  if (action == 'd')
+    wl_client_destroy(control.client);
+  if (action == 'q')
+    wl_display_terminate(control.display);
+  return 0;
+}
+}
+
 int main(int argc, char **argv) {
   QCoreApplication app(argc, argv);
   setenv("XKB_DEFAULT_LAYOUT", "pl", 1);
   setenv("XKB_DEFAULT_VARIANT", "", 1);
   setenv("XKB_DEFAULT_OPTIONS", "", 1);
-  int sockets[2], control[2];
+  // Never fall back to the real session when WAYLAND_SOCKET is consumed.
+  setenv("WAYLAND_DISPLAY", "/dev/null", 1);
+  int sockets[2], firstAttempt[2], badSync[2], retry[2], control[2];
   check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == 0,
         "socketpair");
+  check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, firstAttempt) == 0,
+        "failed setup socketpair");
+  check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, badSync) == 0,
+        "failed sync socketpair");
+  check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, retry) == 0,
+        "reconnection socketpair");
   check(pipe(control) == 0, "control pipe");
   auto *server = wl_display_create();
   wl_global_create(server, &wl_seat_interface, 9, nullptr, bindSeat);
   wl_global_create(server, &zwp_virtual_keyboard_manager_v1_interface, 1,
-                   nullptr, bindKeyboard);
+                   nullptr, bindTestKeyboard);
   wl_global_create(server, &zwlr_virtual_pointer_manager_v1_interface, 2,
                    nullptr, bindPointer);
-  wl_client_create(server, sockets[0]);
+  Output left{-1600, 0, 2400, 1350, 2, WL_OUTPUT_TRANSFORM_NORMAL};
+  Output right{0, 0, 900, 1200, 1, WL_OUTPUT_TRANSFORM_90};
+  left.global = wl_global_create(server, &wl_output_interface, 4, &left, bindOutput);
+  // A version-1 output exercises the core-protocol fallback.
+  right.global = wl_global_create(server, &wl_output_interface, 1, &right, bindOutput);
+  wl_global_create(server, &zxdg_output_manager_v1_interface, 3, nullptr, bindOutputManager);
+  ServerControl serverControl{server, wl_client_create(server, sockets[0]), left.global};
+  wl_client_create(server, firstAttempt[0]);
+  rejectKeyboardFor = wl_client_create(server, badSync[0]);
+  wl_client_create(server, retry[0]);
   auto *stopSource =
       wl_event_loop_add_fd(wl_display_get_event_loop(server), control[0],
-                           WL_EVENT_READABLE, stopServer, server);
-  setenv("WAYLAND_SOCKET", std::to_string(sockets[1]).c_str(), 1);
+                           WL_EVENT_READABLE, controlServer, &serverControl);
+  setenv("WAYLAND_SOCKET", std::to_string(firstAttempt[1]).c_str(), 1);
   std::thread thread([&] { wl_display_run(server); });
   int result = 0;
   try {
     hkcf::WaylandInput input;
-    check(input.ensureReady(), "isolated input ready");
+    failKeymapWrite = true;
+    check(!input.ensureReady(), "first setup reports a keymap failure");
+    check(!input.ensureReady(), "partial devices do not make a subsequent setup ready");
+    failKeymapWrite = false;
+    setenv("WAYLAND_SOCKET", std::to_string(badSync[1]).c_str(), 1);
+    check(!input.ensureReady(), "first device roundtrip reports a protocol error");
+    check(!input.ensureReady(), "failed roundtrip does not leave ready devices");
+    setenv("WAYLAND_SOCKET", std::to_string(sockets[1]).c_str(), 1);
+    check(input.ensureReady(), "isolated input ready after failed setup");
+    check(input.logicalBounds() == QRect(-1600, -100, 2800, 1000), "logical multi-output bounds");
     const auto sync = [&] {
       const int before = capture.frames;
       check(input.pointerMotion(0, 0), "barrier motion");
@@ -45,6 +147,28 @@ int main(int argc, char **argv) {
         QThread::msleep(1);
       check(capture.frames > before, "Wayland event barrier");
     };
+    for (const auto& [x, expected] : {std::pair{-1200, 400u}, {-400, 1200u}, {600, 2200u}}) {
+      for (bool useEisCoordinates : {false, true}) {
+        const auto extent = useEisCoordinates ? std::optional{QSize(2800, 1000)} : std::nullopt;
+        check(input.pointerMotionAbsolute(useEisCoordinates ? x + 1600 : x,
+                                           useEisCoordinates ? 300 : 200, extent),
+              "absolute layout coordinates");
+        sync();
+        std::lock_guard lock(capture.mutex);
+        check(capture.x == expected && capture.y == 300 && capture.w == 2800 && capture.h == 1000,
+              "absolute request uses both outputs and negative origin");
+      }
+    }
+    check(input.pointerAxis(0.1, -0.2, true, true), "smooth scroll with finish");
+    sync();
+    {
+      std::lock_guard lock(capture.mutex);
+      const auto& axes = capture.axes;
+      check(axes.size() == 4 && axes[0].axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL &&
+            std::abs(axes[0].value - 0.1) < 0.002 && std::abs(axes[1].value + 0.2) < 0.002 &&
+            !axes[0].stopped && !axes[1].stopped && axes[2].stopped && axes[3].stopped,
+            "small continuous deltas survive before both stop requests");
+    }
     const auto released = [&] {
       sync();
       std::lock_guard lock(capture.mutex);
@@ -247,6 +371,35 @@ int main(int argc, char **argv) {
             "owned modifier release");
       released();
     }
+    int owner, nextOwner;
+    hkcf::InputState state(input);
+    check(state.keyboardKeycode(&owner, KEY_LEFTCTRL, true), "hold Ctrl before disconnect");
+    sync();
+    check(write(control[1], "r", 1) == 1, "remove left output");
+    const auto wait = [&](auto predicate) {
+      QElapsedTimer timer;
+      timer.start();
+      while (!predicate() && timer.elapsed() < 3000) {
+        QCoreApplication::processEvents();
+        QThread::msleep(1);
+      }
+      return predicate();
+    };
+    check(wait([&] { return input.logicalBounds() == QRect(0, 0, 1200, 900); }),
+          "idle Wayland notifier processes output removal");
+    check(!input.pointerMotionAbsolute(0, 0, QSize(2800, 1000)),
+          "pre-resize EIS coordinates cannot move the new layout");
+    const auto generation = input.generation();
+    check(write(control[1], "d", 1) == 1, "disconnect active client");
+    check(wait([&] { return input.generation() != generation; }), "idle Wayland notifier detects disconnect");
+    check(!input.ensureReady(), "disconnected input reports unavailable");
+    setenv("WAYLAND_SOCKET", std::to_string(retry[1]).c_str(), 1);
+    check(state.keyboardKeycode(&nextOwner, KEY_LEFTCTRL, true), "reconnect and press previously held Ctrl");
+    sync();
+    check(input.isKeycodePressed(KEY_LEFTCTRL), "old owner cannot suppress the press on the new keyboard");
+    state.releaseOwner(&nextOwner);
+    released();
+
     std::cout << "Shifted keysym repeat and release tests passed on isolated "
                  "Wayland server\n";
   } catch (const std::exception &error) {

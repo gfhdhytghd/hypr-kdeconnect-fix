@@ -6,12 +6,15 @@
 
 #include <QDBusConnection>
 #include <QDBusError>
+#include <QDBusMessage>
 #include <QDBusObjectPath>
 #include <QDBusServiceWatcher>
 #include <QDBusVirtualObject>
 #include <QElapsedTimer>
 #include <QHash>
 #include <QVariantMap>
+
+class QTimer;
 
 namespace hkcf {
 
@@ -35,7 +38,13 @@ class PortalBackend : public QDBusVirtualObject {
         int eventsInRateWindow = 0;
         bool devicesSelected = false;
         bool started = false;
-        bool eisConnected = false;
+        bool scrollingX = false;
+        bool scrollingY = false;
+    };
+
+    struct PendingRequest {
+        QDBusMessage message;
+        QTimer* timer = nullptr;
     };
 
     static constexpr std::uint32_t kKeyboard = 1;
@@ -52,6 +61,10 @@ class PortalBackend : public QDBusVirtualObject {
     [[nodiscard]] QDBusMessage error(const QDBusMessage& message, QDBusError::ErrorType type, const QString& text) const;
 
     bool handleRemoteDesktop(const QDBusMessage& message, const QDBusConnection& connection);
+    bool queueRequest(const QDBusMessage& message, const QDBusConnection& connection);
+    bool handleRequest(const QDBusMessage& message, const QDBusConnection& connection);
+    QDBusMessage completeRequest(const QDBusMessage& message, const QDBusConnection& connection);
+    QSharedPointer<int> sessionToken(const QString& path) const;
     bool handleSession(const QDBusMessage& message, const QDBusConnection& connection);
     bool handleProperties(const QDBusMessage& message, const QDBusConnection& connection);
     bool handleIntrospectable(const QDBusMessage& message, const QDBusConnection& connection);
@@ -59,7 +72,6 @@ class PortalBackend : public QDBusVirtualObject {
 
     QVariant propertyValue(const QString& interface, const QString& property) const;
     QVariantMap propertiesFor(const QString& interface) const;
-    bool ensureInputReady(const QDBusMessage& message, const QDBusConnection& connection);
     bool sendInputResult(const QDBusMessage& message, const QDBusConnection& connection, bool ok);
     bool checkNotifyRate(const QDBusMessage& message, const QDBusConnection& connection, Session& session);
 
@@ -68,6 +80,7 @@ class PortalBackend : public QDBusVirtualObject {
 
     QDBusServiceWatcher* m_ownerWatcher = nullptr;
     QHash<QString, Session> m_sessions;
+    QHash<QString, PendingRequest> m_requests;
     WaylandInput m_input;
     InputState m_inputs;
     EisInputBridge m_eis;

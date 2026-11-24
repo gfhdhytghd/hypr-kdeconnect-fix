@@ -7,7 +7,6 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <cmath>
 #include <cstring>
 #include <cstdlib>
 #include <fcntl.h>
@@ -122,7 +121,8 @@ void configureRegion(eis_device* device, const QRect& bounds) {
     eis_region* region = eis_device_new_region(device);
     if (!region)
         return;
-    eis_region_set_offset(region, static_cast<std::uint32_t>(std::max(0, bounds.x())), static_cast<std::uint32_t>(std::max(0, bounds.y())));
+    // EIS offsets are unsigned. Advertise coordinates relative to the layout origin.
+    eis_region_set_offset(region, 0, 0);
     eis_region_set_size(region,
                         static_cast<std::uint32_t>(std::max(1, bounds.width())),
                         static_cast<std::uint32_t>(std::max(1, bounds.height())));
@@ -131,11 +131,11 @@ void configureRegion(eis_device* device, const QRect& bounds) {
     eis_region_unref(region);
 }
 
-int wheelStep(double delta) {
-    if (!std::isfinite(delta) || delta == 0.0)
-        return 0;
-    return delta > 0.0 ? 1 : -1;
-}
+constexpr auto kPointerCapabilities = {EIS_DEVICE_CAP_POINTER, EIS_DEVICE_CAP_POINTER_ABSOLUTE,
+                                       EIS_DEVICE_CAP_BUTTON, EIS_DEVICE_CAP_SCROLL};
+constexpr auto kSeatCapabilities = {EIS_DEVICE_CAP_KEYBOARD, EIS_DEVICE_CAP_TEXT, EIS_DEVICE_CAP_POINTER,
+                                    EIS_DEVICE_CAP_POINTER_ABSOLUTE, EIS_DEVICE_CAP_BUTTON, EIS_DEVICE_CAP_SCROLL};
+constexpr unsigned kScrollAndButton = EIS_DEVICE_CAP_SCROLL | EIS_DEVICE_CAP_BUTTON;
 
 } // namespace
 
@@ -145,6 +145,10 @@ EisInputBridge::EisInputBridge(WaylandInput& input, InputState& inputs, QObject*
     , m_inputs(inputs)
     , m_clock(std::move(clock)) {
     m_rateTimer.start();
+    m_input.setLayoutChanged([this] {
+        // The Wayland callback can run inside an EIS or D-Bus handler.
+        QMetaObject::invokeMethod(this, [this] { refreshAbsoluteDevices(); }, Qt::QueuedConnection);
+    });
     // Generate once at startup, independently of any display connection.
     if (auto* context = xkb_context_new(XKB_CONTEXT_NO_FLAGS)) {
         if (auto* base = xkb_keymap_new_from_names(context, nullptr, XKB_KEYMAP_COMPILE_NO_FLAGS)) {
@@ -168,6 +172,7 @@ EisInputBridge::EisInputBridge(WaylandInput& input, InputState& inputs, QObject*
 }
 
 EisInputBridge::~EisInputBridge() {
+    m_input.setLayoutChanged({});
     cleanup();
 }
 
@@ -176,10 +181,17 @@ qint64 EisInputBridge::nowMs() const {
 }
 
 std::optional<int> EisInputBridge::addClient(const QString& sessionId, std::uint32_t deviceTypes, QString* errorText, bool lookupKeyboard) {
-    if (m_clients.contains(sessionId)) {
-        if (errorText)
-            *errorText = QStringLiteral("EIS client already exists for session");
-        return std::nullopt;
+    if (const auto it = m_clients.constFind(sessionId); it != m_clients.cend())
+        dispatch(it->context);
+    if (const auto it = m_clients.constFind(sessionId); it != m_clients.cend()) {
+        if (it->connected) {
+            if (errorText)
+                *errorText = QStringLiteral("EIS client already exists for session");
+            return std::nullopt;
+        }
+        // libeis does not emit a disconnect event for a fd closed before
+        // handshake. An explicit retry may replace that pending fd.
+        removeClient(sessionId);
     }
 
     // libeis does not identify a backend fd until its handshake completes.
@@ -216,7 +228,8 @@ void EisInputBridge::removeClient(const QString& sessionId) {
         return;
     const auto client = *it;
     m_clients.erase(it);
-    delete client.notifier;
+    client.notifier->setEnabled(false);
+    client.notifier->deleteLater();
 
     const auto seats = m_seats.keys();
     for (auto* seat : seats) {
@@ -233,6 +246,18 @@ void EisInputBridge::removeClient(const QString& sessionId) {
 void EisInputBridge::dispatch(eis* context) {
     eis_dispatch(context);
     while (eis_event* event = eis_get_event(context)) {
+        if (eis_event_get_type(event) == EIS_EVENT_CLIENT_DISCONNECT) {
+            // Each fd has its own context. Drop it after releasing the current event.
+            eis_event_unref(event);
+            for (auto it = m_clients.cbegin(); it != m_clients.cend(); ++it) {
+                if (it->context == context) {
+                    const auto id = it.key();
+                    removeClient(id);
+                    break;
+                }
+            }
+            return;
+        }
         handleEvent(event);
         eis_event_unref(event);
     }
@@ -244,7 +269,6 @@ void EisInputBridge::handleEvent(eis_event* event) {
         handleClientConnect(eis_event_get_client(event));
         break;
     case EIS_EVENT_CLIENT_DISCONNECT:
-        handleClientDisconnect(eis_event_get_client(event));
         break;
     case EIS_EVENT_SEAT_BIND:
     case EIS_EVENT_SEAT_DEVICE_REQUESTED:
@@ -287,14 +311,15 @@ void EisInputBridge::handleClientConnect(eis_client* client) {
         return;
     }
 
-    const auto context = std::find_if(m_clients.cbegin(), m_clients.cend(), [client](const auto& state) {
+    const auto context = std::find_if(m_clients.begin(), m_clients.end(), [client](const auto& state) {
         return state.context == eis_client_get_context(client);
     });
-    if (context == m_clients.cend()) {
+    if (context == m_clients.end()) {
         eis_client_disconnect(client);
         return;
     }
     eis_client_connect(client);
+    context->connected = true;
 
     eis_seat* seat = eis_client_new_seat(client, "default");
     if (!seat)
@@ -311,22 +336,12 @@ void EisInputBridge::handleClientConnect(eis_client* client) {
     }
 
     auto* state = new SeatState;
-    state->client = client;
+    state->client = eis_client_ref(client);
     state->deviceTypes = context->deviceTypes;
     state->lookupKeyboard = context->lookupKeyboard;
     state->lookupRateWindowStartMs = nowMs();
     m_seats.insert(seat, state);
     eis_seat_add(seat);
-}
-
-void EisInputBridge::handleClientDisconnect(eis_client* client) {
-    QList<eis_seat*> seats;
-    for (auto it = m_seats.cbegin(); it != m_seats.cend(); ++it) {
-        if (it.value()->client == client)
-            seats.append(it.key());
-    }
-    for (eis_seat* seat : seats)
-        removeSeat(seat);
 }
 
 void EisInputBridge::handleSeatBind(eis_event* event) {
@@ -335,41 +350,72 @@ void EisInputBridge::handleSeatBind(eis_event* event) {
     if (!state)
         return;
 
-    if ((state->deviceTypes & 1u) && eis_event_seat_has_capability(event, EIS_DEVICE_CAP_KEYBOARD) && !state->keyboard)
-        state->keyboard = addKeyboard(seat);
-    if ((state->deviceTypes & 1u) && eis_event_seat_has_capability(event, EIS_DEVICE_CAP_TEXT) && !state->text)
-        state->text = addText(seat);
-    if ((state->deviceTypes & 2u) && (eis_event_seat_has_capability(event, EIS_DEVICE_CAP_POINTER) || eis_event_seat_has_capability(event, EIS_DEVICE_CAP_BUTTON) ||
-         eis_event_seat_has_capability(event, EIS_DEVICE_CAP_SCROLL)) &&
-        !state->pointer)
-        state->pointer = addPointer(seat);
-    if ((state->deviceTypes & 2u) && eis_event_seat_has_capability(event, EIS_DEVICE_CAP_POINTER_ABSOLUTE) && !state->absolutePointer)
-        state->absolutePointer = addAbsolutePointer(seat);
+    unsigned requested = 0;
+    for (auto cap : kSeatCapabilities) {
+        if (eis_event_seat_has_capability(event, cap))
+            requested |= cap;
+    }
+    if (eis_event_get_type(event) == EIS_EVENT_SEAT_BIND)
+        state->boundCapabilities = requested;
+
+    const unsigned allowed = ((state->deviceTypes & 1u) ? (EIS_DEVICE_CAP_KEYBOARD | EIS_DEVICE_CAP_TEXT) : 0u) |
+                             ((state->deviceTypes & 2u) ? (EIS_DEVICE_CAP_POINTER | EIS_DEVICE_CAP_POINTER_ABSOLUTE | kScrollAndButton) : 0u);
+    const unsigned bound = state->boundCapabilities & allowed;
+    requested &= bound;
+
+    const auto syncKeyboard = [&](eis_device*& device, unsigned capability, auto create) {
+        if (!(bound & capability))
+            removeDevice(device);
+        else if (!device && (requested & capability))
+            device = (this->*create)(seat);
+    };
+    syncKeyboard(state->keyboard, EIS_DEVICE_CAP_KEYBOARD, &EisInputBridge::addKeyboard);
+    syncKeyboard(state->text, EIS_DEVICE_CAP_TEXT, &EisInputBridge::addText);
+
+    const auto syncPointer = [&](eis_device*& device, unsigned& current, unsigned caps, unsigned trigger) {
+        if (device && current != caps)
+            removeDevice(device);
+        current = caps;
+        if (!device && caps && (requested & trigger))
+            device = addPointer(seat, caps);
+    };
+    const unsigned relative = bound & (EIS_DEVICE_CAP_POINTER | kScrollAndButton);
+    const unsigned absolute = (bound & EIS_DEVICE_CAP_POINTER_ABSOLUTE)
+        ? bound & (EIS_DEVICE_CAP_POINTER_ABSOLUTE | kScrollAndButton) : 0u;
+    // Deskflow selects an absolute device that also advertises buttons and scrolling.
+    syncPointer(state->pointer, state->pointerCapabilities, relative, relative);
+    syncPointer(state->absolutePointer, state->absoluteCapabilities, absolute, EIS_DEVICE_CAP_POINTER_ABSOLUTE);
 }
 
 void EisInputBridge::handleDeviceClosed(eis_device* device) {
-    if (!device)
-        return;
-    releaseInput(device);
-    eis_seat* seat = eis_device_get_seat(device);
-    SeatState* state = m_seats.value(seat, nullptr);
+    auto* state = device ? m_seats.value(eis_device_get_seat(device), nullptr) : nullptr;
     if (!state)
         return;
-    if (state->keyboard == device) {
-        eis_device_unref(state->keyboard);
-        state->keyboard = nullptr;
+    for (auto** slot : {&state->keyboard, &state->text, &state->pointer, &state->absolutePointer}) {
+        if (*slot == device) {
+            removeDevice(*slot);
+            return;
+        }
     }
-    if (state->text == device) {
-        eis_device_unref(state->text);
-        state->text = nullptr;
-    }
-    if (state->pointer == device) {
-        eis_device_unref(state->pointer);
-        state->pointer = nullptr;
-    }
-    if (state->absolutePointer == device) {
-        eis_device_unref(state->absolutePointer);
-        state->absolutePointer = nullptr;
+}
+
+void EisInputBridge::removeDevice(eis_device*& device) {
+    if (!device)
+        return;
+    auto* removed = std::exchange(device, nullptr);
+    releaseInput(removed);
+    eis_device_remove(removed);
+    eis_device_unref(removed);
+}
+
+void EisInputBridge::refreshAbsoluteDevices() {
+    const auto bounds = m_input.logicalBounds();
+    for (auto it = m_seats.begin(); it != m_seats.end(); ++it) {
+        auto& state = *it.value();
+        if (state.absolutePointer && state.absoluteSize != bounds.size()) {
+            removeDevice(state.absolutePointer);
+            state.absolutePointer = addPointer(it.key(), state.absoluteCapabilities);
+        }
     }
 }
 
@@ -389,19 +435,23 @@ void EisInputBridge::handleInputEvent(eis_event* event) {
         m_input.pointerMotion(eis_event_pointer_get_dx(event), eis_event_pointer_get_dy(event));
         break;
     case EIS_EVENT_POINTER_MOTION_ABSOLUTE:
-        m_input.pointerMotionAbsolute(eis_event_pointer_get_absolute_x(event), eis_event_pointer_get_absolute_y(event));
+        m_input.pointerMotionAbsolute(eis_event_pointer_get_absolute_x(event), eis_event_pointer_get_absolute_y(event),
+                                      state->absoluteSize);
         break;
     case EIS_EVENT_BUTTON_BUTTON:
         m_inputs.pointerButton(device, eis_event_button_get_button(event), eis_event_button_get_is_press(event));
         break;
-    case EIS_EVENT_SCROLL_DELTA:
-        if (const int x = wheelStep(eis_event_scroll_get_dx(event)); x != 0)
-            m_input.pointerAxisDiscrete(1, x);
-        if (const int y = wheelStep(eis_event_scroll_get_dy(event)); y != 0)
-            m_input.pointerAxisDiscrete(0, y);
+    case EIS_EVENT_SCROLL_DELTA: {
+        const auto dx = eis_event_scroll_get_dx(event);
+        const auto dy = eis_event_scroll_get_dy(event);
+        auto& scroll = m_scroll[device];
+        scroll.continuousX |= dx != 0;
+        scroll.continuousY |= dy != 0;
+        m_input.pointerAxis(dx, dy);
         break;
+    }
     case EIS_EVENT_SCROLL_DISCRETE: {
-        auto& remainder = m_scrollRemainders[eis_event_get_device(event)];
+        auto& scroll = m_scroll[device];
         const auto steps = [](int& pending, int delta) {
             if ((pending < 0 && delta > 0) || (pending > 0 && delta < 0))
                 pending = 0;
@@ -409,8 +459,8 @@ void EisInputBridge::handleInputEvent(eis_event* event) {
             pending = static_cast<int>(total % 120);
             return static_cast<int>(total / 120);
         };
-        const int x = steps(remainder.first, eis_event_scroll_get_discrete_dx(event));
-        const int y = steps(remainder.second, eis_event_scroll_get_discrete_dy(event));
+        const int x = steps(scroll.xRemainder, eis_event_scroll_get_discrete_dx(event));
+        const int y = steps(scroll.yRemainder, eis_event_scroll_get_discrete_dy(event));
         if (x != 0)
             m_input.pointerAxisDiscrete(1, x);
         if (y != 0)
@@ -419,19 +469,23 @@ void EisInputBridge::handleInputEvent(eis_event* event) {
     }
     case EIS_EVENT_SCROLL_STOP:
     case EIS_EVENT_SCROLL_CANCEL: {
-        auto it = m_scrollRemainders.find(eis_event_get_device(event));
-        if (eis_event_scroll_get_stop_x(event)) {
-            if (it != m_scrollRemainders.end())
-                it->first = 0;
-            m_input.pointerAxisDiscrete(1, 0);
+        auto& scroll = m_scroll[device];
+        const bool stopX = eis_event_scroll_get_stop_x(event);
+        const bool stopY = eis_event_scroll_get_stop_y(event);
+        const bool smoothX = stopX && std::exchange(scroll.continuousX, false);
+        const bool smoothY = stopY && std::exchange(scroll.continuousY, false);
+        if (smoothX || smoothY)
+            m_input.pointerAxis(0, 0, smoothX, smoothY);
+        if (stopX) {
+            scroll.xRemainder = 0;
+            if (!smoothX)
+                m_input.pointerAxisDiscrete(1, 0);
         }
-        if (eis_event_scroll_get_stop_y(event)) {
-            if (it != m_scrollRemainders.end())
-                it->second = 0;
-            m_input.pointerAxisDiscrete(0, 0);
+        if (stopY) {
+            scroll.yRemainder = 0;
+            if (!smoothY)
+                m_input.pointerAxisDiscrete(0, 0);
         }
-        if (it != m_scrollRemainders.end() && it->first == 0 && it->second == 0)
-            m_scrollRemainders.erase(it);
         break;
     }
     case EIS_EVENT_TEXT_KEYSYM:
@@ -525,41 +579,22 @@ eis_device* EisInputBridge::addText(eis_seat* seat) {
     return device;
 }
 
-eis_device* EisInputBridge::addPointer(eis_seat* seat) {
+eis_device* EisInputBridge::addPointer(eis_seat* seat, unsigned capabilities) {
     eis_device* device = eis_seat_new_device(seat);
     if (!device)
         return nullptr;
+    const bool absolute = capabilities & EIS_DEVICE_CAP_POINTER_ABSOLUTE;
     eis_device_configure_type(device, EIS_DEVICE_TYPE_VIRTUAL);
-    eis_device_configure_name(device, "hypr-kdeconnect pointer");
-    eis_device_configure_capability(device, EIS_DEVICE_CAP_POINTER);
-    eis_device_configure_capability(device, EIS_DEVICE_CAP_BUTTON);
-    eis_device_configure_capability(device, EIS_DEVICE_CAP_SCROLL);
-    eis_device_add(device);
-    eis_device_resume(device);
-    return device;
-}
-
-eis_device* EisInputBridge::addAbsolutePointer(eis_seat* seat) {
-    eis_device* device = eis_seat_new_device(seat);
-    if (!device)
-        return nullptr;
-    eis_device_configure_type(device, EIS_DEVICE_TYPE_VIRTUAL);
-    eis_device_configure_name(device, "hypr-kdeconnect absolute pointer");
-    eis_device_configure_capability(device, EIS_DEVICE_CAP_POINTER_ABSOLUTE);
-    // K&K: Deskflow's EiScreen::addDevice() only latches m_eiAbs onto a device
-    // that has POINTER_ABSOLUTE *and* BUTTON *and* SCROLL all at once (see
-    // deskflow src/lib/platform/EiScreen.cpp). We used to split those across
-    // addPointer() (relative + button + scroll) and this device (absolute
-    // only), so m_eiAbs never matched and EiScreen::enter() silently skipped
-    // positioning the cursor on screen entry (no fakeMouseMove call at all -
-    // observed as "leaving screen"/"entering screen" oscillating without the
-    // cursor ever actually landing on this client). Deskflow never routes real
-    // button/scroll events through the absolute device (those go through
-    // m_eiPointer, see fakeMouseButton/fakeMouseWheel), so advertising the
-    // capability here purely satisfies the matching check and is otherwise inert.
-    eis_device_configure_capability(device, EIS_DEVICE_CAP_BUTTON);
-    eis_device_configure_capability(device, EIS_DEVICE_CAP_SCROLL);
-    configureRegion(device, m_input.logicalBounds());
+    eis_device_configure_name(device, absolute ? "hypr-kdeconnect absolute pointer" : "hypr-kdeconnect pointer");
+    for (auto cap : kPointerCapabilities) {
+        if (capabilities & cap)
+            eis_device_configure_capability(device, cap);
+    }
+    if (absolute) {
+        const auto bounds = m_input.logicalBounds();
+        m_seats.value(seat)->absoluteSize = bounds.size();
+        configureRegion(device, bounds);
+    }
     eis_device_add(device);
     eis_device_resume(device);
     return device;
@@ -567,31 +602,22 @@ eis_device* EisInputBridge::addAbsolutePointer(eis_seat* seat) {
 
 void EisInputBridge::releaseInput(eis_device* device) {
     m_inputs.releaseOwner(device);
-    m_scrollRemainders.remove(device);
+    const auto scroll = m_scroll.take(device);
+    if (scroll.continuousX || scroll.continuousY)
+        m_input.pointerAxis(0, 0, scroll.continuousX, scroll.continuousY);
 }
 
 void EisInputBridge::removeSeat(eis_seat* seat) {
     SeatState* state = m_seats.take(seat);
     if (!state)
         return;
-    if (state->keyboard) {
-        releaseInput(state->keyboard);
-        eis_device_unref(state->keyboard);
-    }
-    if (state->text) {
-        releaseInput(state->text);
-        eis_device_unref(state->text);
-    }
-    if (state->pointer) {
-        releaseInput(state->pointer);
-        eis_device_unref(state->pointer);
-    }
-    if (state->absolutePointer) {
-        releaseInput(state->absolutePointer);
-        eis_device_unref(state->absolutePointer);
-    }
-    delete state;
+    removeDevice(state->keyboard);
+    removeDevice(state->text);
+    removeDevice(state->pointer);
+    removeDevice(state->absolutePointer);
     eis_seat_unref(seat);
+    eis_client_unref(state->client);
+    delete state;
 }
 
 void EisInputBridge::cleanup() {

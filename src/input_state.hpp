@@ -30,7 +30,11 @@ class InputState {
     static bool isPressed(const PressedInputs& inputs, std::uint32_t code);
     static bool update(PressedInputs& inputs, const void* owner, std::uint32_t code, bool pressed);
 
+    bool prepareInput();
+    bool updateKeycode(const void* owner, std::uint32_t code, bool pressed);
+
     WaylandInput& m_input;
+    std::uint64_t m_generation = 0;
     PressedInputs m_keys;
     PressedInputs m_buttons;
     // Stable tokens distinguish a keysym's physical keys from raw keycodes.

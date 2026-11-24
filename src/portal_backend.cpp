@@ -1,6 +1,7 @@
 #include "portal_backend.hpp"
 
 #include "security_policy.hpp"
+#include "install_paths.hpp"
 
 #include <algorithm>
 #include <optional>
@@ -25,6 +26,8 @@ namespace {
 
 constexpr auto kDesktopPath = "/org/freedesktop/portal/desktop";
 constexpr auto kRemoteDesktopInterface = "org.freedesktop.impl.portal.RemoteDesktop";
+constexpr auto kRequestInterface = "org.freedesktop.impl.portal.Request";
+constexpr auto kRequestPrefix = "/org/freedesktop/portal/desktop/request/";
 constexpr auto kSessionInterface = "org.freedesktop.impl.portal.Session";
 constexpr auto kPropertiesInterface = "org.freedesktop.DBus.Properties";
 constexpr auto kIntrospectableInterface = "org.freedesktop.DBus.Introspectable";
@@ -146,12 +149,6 @@ QString verifiedKdeConnectExecutablePath(const QDBusConnection& connection, cons
     return executablePath;
 }
 
-void sendPortalRequestResponse(const QDBusConnection& connection, const QDBusMessage& response) {
-    QTimer::singleShot(kPortalRequestResponseDelayMs, [connection, response]() {
-        connection.send(response);
-    });
-}
-
 } // namespace
 
 PortalBackend::PortalBackend(QObject* parent)
@@ -168,6 +165,8 @@ bool PortalBackend::handleMessage(const QDBusMessage& message, const QDBusConnec
         return handleRemoteDesktop(message, connection);
     if (interface == QString::fromLatin1(kSessionInterface))
         return handleSession(message, connection);
+    if (interface == QString::fromLatin1(kRequestInterface))
+        return handleRequest(message, connection);
     if (interface == QString::fromLatin1(kPropertiesInterface))
         return handleProperties(message, connection);
     if (interface == QString::fromLatin1(kIntrospectableInterface))
@@ -281,6 +280,14 @@ QString PortalBackend::introspect(const QString& path) const {
 )XML");
     }
 
+    if (m_requests.contains(path)) {
+        return QStringLiteral(R"XML(
+<interface name="org.freedesktop.impl.portal.Request">
+  <method name="Close"/>
+</interface>
+)XML");
+    }
+
     if (isSessionPath(path)) {
         return QStringLiteral(R"XML(
 <node>
@@ -316,127 +323,8 @@ bool PortalBackend::handleRemoteDesktop(const QDBusMessage& message, const QDBus
     const auto args = message.arguments();
     const QString member = message.member();
 
-    if (member == QStringLiteral("CreateSession")) {
-        const auto requestHandle = typedArg<QDBusObjectPath>(args, 0);
-        const auto sessionHandle = typedArg<QDBusObjectPath>(args, 1);
-        const auto appId = typedArg<QString>(args, 2);
-        const auto options = typedArg<QVariantMap>(args, 3);
-        if (args.size() != 4 || !requestHandle || !sessionHandle || !appId || !options) {
-            connection.send(error(message, QDBusError::InvalidArgs, QStringLiteral("invalid CreateSession arguments")));
-            return true;
-        }
-
-        const QString path = sessionHandle->path();
-        if (!isSessionPath(path)) {
-            connection.send(error(message, QDBusError::InvalidObjectPath, QStringLiteral("invalid session handle path")));
-            return true;
-        }
-        if (!security::isPlausibleAppId(*appId)) {
-            connection.send(error(message, QDBusError::InvalidArgs, QStringLiteral("invalid app id")));
-            return true;
-        }
-        if (m_sessions.contains(path)) {
-            connection.send(error(message, QDBusError::InvalidArgs, QStringLiteral("session handle already exists")));
-            return true;
-        }
-        if (m_sessions.size() >= security::kMaxSessions) {
-            connection.send(error(message, QDBusError::LimitsExceeded, QStringLiteral("too many active sessions")));
-            return true;
-        }
-
-        Session session;
-        session.owner = message.service();
-        session.appId = security::normalizedAppId(*appId);
-        session.clientOwner = security::senderBusNameFromSessionPath(path).value_or(QString());
-        watchSessionOwners(session, connection);
-        m_sessions.insert(path, session);
-
-        QVariantMap results;
-        results.insert(QStringLiteral("session"), path);
-        results.insert(QStringLiteral("session_id"), path);
-        sendPortalRequestResponse(connection, response(message, 0, results));
-        return true;
-    }
-
-    if (member == QStringLiteral("SelectDevices")) {
-        const auto sessionHandle = typedArg<QDBusObjectPath>(args, 1);
-        const auto options = typedArg<QVariantMap>(args, 3);
-        if (args.size() != 4 || !typedArg<QDBusObjectPath>(args, 0) || !sessionHandle || !typedArg<QString>(args, 2) || !options) {
-            connection.send(error(message, QDBusError::InvalidArgs, QStringLiteral("invalid SelectDevices arguments")));
-            return true;
-        }
-
-        auto session = m_sessions.find(sessionHandle->path());
-        if (session == m_sessions.end()) {
-            sendPortalRequestResponse(connection, response(message, 2));
-            return true;
-        }
-        if (!isSessionOwner(message, *session)) {
-            connection.send(error(message, QDBusError::AccessDenied, QStringLiteral("session belongs to another D-Bus caller")));
-            return true;
-        }
-
-        if (session->started) {
-            connection.send(error(message, QDBusError::InvalidArgs, QStringLiteral("devices cannot be selected after Start")));
-            return true;
-        }
-
-        const auto requestedTypes = uintOption(*options, QStringLiteral("types"), kSupportedDevices);
-        if (!requestedTypes) {
-            connection.send(error(message, QDBusError::InvalidArgs, QStringLiteral("invalid device type mask")));
-            return true;
-        }
-
-        session->requestedTypes = *requestedTypes & kSupportedDevices;
-        if (!session->requestedTypes) {
-            sendPortalRequestResponse(connection, response(message, 2, {{QStringLiteral("error"), QStringLiteral("no supported devices selected")}}));
-            return true;
-        }
-        session->devicesSelected = true;
-        sendPortalRequestResponse(connection, response(message, 0));
-        return true;
-    }
-
-    if (member == QStringLiteral("Start")) {
-        const auto sessionHandle = typedArg<QDBusObjectPath>(args, 1);
-        const auto appId = typedArg<QString>(args, 2);
-        if (args.size() != 5 || !typedArg<QDBusObjectPath>(args, 0) || !sessionHandle || !appId || !typedArg<QString>(args, 3) ||
-            !typedArg<QVariantMap>(args, 4)) {
-            connection.send(error(message, QDBusError::InvalidArgs, QStringLiteral("invalid Start arguments")));
-            return true;
-        }
-
-        auto session = m_sessions.find(sessionHandle->path());
-        if (session == m_sessions.end()) {
-            sendPortalRequestResponse(connection, response(message, 2));
-            return true;
-        }
-        if (!isSessionOwner(message, *session)) {
-            connection.send(error(message, QDBusError::AccessDenied, QStringLiteral("session belongs to another D-Bus caller")));
-            return true;
-        }
-
-        if (!session->devicesSelected) {
-            sendPortalRequestResponse(connection, response(message, 2, {{QStringLiteral("error"), QStringLiteral("devices were not selected")}}));
-            return true;
-        }
-        if (!appId->isEmpty())
-            session->appId = security::normalizedAppId(*appId);
-        if (!isAllowedApp(session->appId, sessionHandle->path(), connection)) {
-            qWarning() << "refusing RemoteDesktop session for app id" << safeForLog(session->appId);
-            sendPortalRequestResponse(connection, response(message, 1, {{QStringLiteral("error"), QStringLiteral("app id is not allowed")}}));
-            return true;
-        }
-        if (!ensureInputReady(message, connection))
-            return true;
-
-        session->started = true;
-        QVariantMap results;
-        results.insert(QStringLiteral("devices"), session->requestedTypes & kSupportedDevices);
-        results.insert(QStringLiteral("clipboard_enabled"), false);
-        sendPortalRequestResponse(connection, response(message, 0, results));
-        return true;
-    }
+    if (member == QStringLiteral("CreateSession") || member == QStringLiteral("SelectDevices") || member == QStringLiteral("Start"))
+        return queueRequest(message, connection);
 
     if (member == QStringLiteral("ConnectToEIS")) {
         const auto sessionHandle = typedArg<QDBusObjectPath>(args, 0);
@@ -454,26 +342,23 @@ bool PortalBackend::handleRemoteDesktop(const QDBusMessage& message, const QDBus
             connection.send(error(message, QDBusError::AccessDenied, QStringLiteral("session belongs to another D-Bus caller")));
             return true;
         }
-        if (!appId->isEmpty())
-            session->appId = security::normalizedAppId(*appId);
-        if (!isAllowedApp(session->appId, sessionHandle->path(), connection)) {
+        const QString effectiveApp = appId->isEmpty() ? session->appId : security::normalizedAppId(*appId);
+        if (!isAllowedApp(effectiveApp, sessionHandle->path(), connection)) {
             connection.send(error(message, QDBusError::AccessDenied, QStringLiteral("app id is not allowed")));
             return true;
         }
-        if (session->eisConnected) {
-            connection.send(error(message, QDBusError::InvalidArgs, QStringLiteral("EIS is already connected for this session")));
+        if (!m_input.ensureReady()) {
+            connection.send(error(message, QDBusError::Failed, m_input.lastError()));
             return true;
         }
-        if (!ensureInputReady(message, connection))
-            return true;
 
         QString eisError;
         QString verifiedExecutable;
-        if (security::needsKdeConnectCallerFallback(session->appId)) {
+        if (security::needsKdeConnectCallerFallback(effectiveApp)) {
             if (const auto sender = security::senderBusNameFromSessionPath(sessionHandle->path()))
                 verifiedExecutable = verifiedKdeConnectExecutablePath(connection, *sender);
         }
-        const bool lookupKeyboard = security::usesLookupKeyboard(session->appId, verifiedExecutable);
+        const bool lookupKeyboard = security::usesLookupKeyboard(effectiveApp, verifiedExecutable);
         const auto fd = m_eis.addClient(sessionHandle->path(), session->requestedTypes, &eisError, lookupKeyboard);
         if (!fd) {
             connection.send(error(message, QDBusError::Failed, eisError));
@@ -481,8 +366,10 @@ bool PortalBackend::handleRemoteDesktop(const QDBusMessage& message, const QDBus
         }
         QDBusUnixFileDescriptor descriptor;
         descriptor.giveFileDescriptor(*fd);
-        session->eisConnected = true;
-        connection.send(message.createReply(QVariant::fromValue(descriptor)));
+        if (!connection.send(message.createReply(QVariant::fromValue(descriptor))))
+            m_eis.removeClient(sessionHandle->path());
+        else
+            session->appId = effectiveApp;
         return true;
     }
 
@@ -529,6 +416,7 @@ bool PortalBackend::handleRemoteDesktop(const QDBusMessage& message, const QDBus
         }
         if (!checkNotifyRate(message, connection, *session))
             return true;
+        // This backend does not publish PipeWire streams. Use compositor logical coordinates.
         return sendInputResult(message, connection, m_input.pointerMotionAbsolute(*x, *y));
     }
 
@@ -551,7 +439,8 @@ bool PortalBackend::handleRemoteDesktop(const QDBusMessage& message, const QDBus
     }
 
     if (member == QStringLiteral("NotifyPointerAxis")) {
-        if (args.size() != 4 || !typedArg<QVariantMap>(args, 1) || !hasDevice(*session, kPointer)) {
+        const auto options = typedArg<QVariantMap>(args, 1);
+        if (args.size() != 4 || !options || !hasDevice(*session, kPointer)) {
             connection.send(error(message, QDBusError::AccessDenied, QStringLiteral("pointer device was not selected")));
             return true;
         }
@@ -561,9 +450,27 @@ bool PortalBackend::handleRemoteDesktop(const QDBusMessage& message, const QDBus
             connection.send(error(message, QDBusError::InvalidArgs, QStringLiteral("invalid pointer axis delta")));
             return true;
         }
-        if (!checkNotifyRate(message, connection, *session))
+        const bool finish = unwrapDbusVariant(options->value(QStringLiteral("finish"))).toBool();
+        const bool activeX = session->scrollingX;
+        const bool activeY = session->scrollingY;
+        if (finish) {
+            session->scrollingX = false;
+            session->scrollingY = false;
+        }
+        if ((!finish || *dx != 0 || *dy != 0) && !checkNotifyRate(message, connection, *session)) {
+            if (finish && (activeX || activeY))
+                m_input.pointerAxis(0, 0, activeX, activeY);
             return true;
-        return sendInputResult(message, connection, m_input.pointerAxis(*dx, *dy));
+        }
+        if (!finish) {
+            session->scrollingX |= *dx != 0;
+            session->scrollingY |= *dy != 0;
+        }
+        const bool stopX = finish && (activeX || *dx != 0);
+        const bool stopY = finish && (activeY || *dy != 0);
+        if (*dx == 0 && *dy == 0 && !stopX && !stopY)
+            return sendInputResult(message, connection, true);
+        return sendInputResult(message, connection, m_input.pointerAxis(*dx, *dy, stopX, stopY));
     }
 
     if (member == QStringLiteral("NotifyPointerAxisDiscrete")) {
@@ -620,6 +527,188 @@ bool PortalBackend::handleRemoteDesktop(const QDBusMessage& message, const QDBus
 
     connection.send(error(message, QDBusError::UnknownMethod, QStringLiteral("unknown RemoteDesktop method %1").arg(member)));
     return true;
+}
+
+QSharedPointer<int> PortalBackend::sessionToken(const QString& path) const {
+    const auto session = m_sessions.constFind(path);
+    return session == m_sessions.cend() ? QSharedPointer<int>{} : session->inputOwner;
+}
+
+bool PortalBackend::queueRequest(const QDBusMessage& message, const QDBusConnection& connection) {
+    const auto handle = typedArg<QDBusObjectPath>(message.arguments(), 0);
+    if (!handle || !handle->path().startsWith(QString::fromLatin1(kRequestPrefix))) {
+        connection.send(error(message, QDBusError::InvalidArgs, QStringLiteral("invalid request handle")));
+        return true;
+    }
+    const auto path = handle->path();
+    if (m_requests.contains(path)) {
+        connection.send(error(message, QDBusError::InvalidArgs, QStringLiteral("request handle already exists")));
+        return true;
+    }
+
+    auto* timer = new QTimer(this);
+    timer->setSingleShot(true);
+    timer->setTimerType(Qt::PreciseTimer);
+    m_requests.insert(path, {message, timer});
+
+    const auto session = typedArg<QDBusObjectPath>(message.arguments(), 1);
+    const auto sessionPath = session ? session->path() : QString{};
+    const auto owner = sessionToken(sessionPath);
+    connect(timer, &QTimer::timeout, this, [this, path, sessionPath, owner, connection, timer] {
+        const auto request = m_requests.take(path);
+        timer->deleteLater();
+        const auto& message = request.message;
+        if (!isTrustedPortalCaller(message, connection) ||
+            (message.member() != QStringLiteral("CreateSession") && owner != sessionToken(sessionPath))) {
+            connection.send(response(message, 2));
+            return;
+        }
+        connection.send(completeRequest(message, connection));
+    });
+    timer->start(kPortalRequestResponseDelayMs);
+    return true;
+}
+
+bool PortalBackend::handleRequest(const QDBusMessage& message, const QDBusConnection& connection) {
+    if (!isTrustedPortalCaller(message, connection)) {
+        connection.send(error(message, QDBusError::AccessDenied, QStringLiteral("Request backend accepts calls only from xdg-desktop-portal")));
+        return true;
+    }
+    if (message.member() != QStringLiteral("Close")) {
+        connection.send(error(message, QDBusError::UnknownMethod, QStringLiteral("unknown Request method")));
+        return true;
+    }
+    if (!message.arguments().isEmpty()) {
+        connection.send(error(message, QDBusError::InvalidArgs, QStringLiteral("Request.Close takes no arguments")));
+        return true;
+    }
+    auto it = m_requests.find(message.path());
+    if (it == m_requests.end() || it->message.service() != message.service()) {
+        connection.send(error(message, QDBusError::UnknownObject, QStringLiteral("no pending request at this path")));
+        return true;
+    }
+    const auto request = *it;
+    m_requests.erase(it);
+    request.timer->stop();
+    request.timer->deleteLater();
+    connection.send(message.createReply());
+    connection.send(response(request.message, 1));
+    return true;
+}
+
+QDBusMessage PortalBackend::completeRequest(const QDBusMessage& message, const QDBusConnection& connection) {
+    const auto args = message.arguments();
+    const auto member = message.member();
+
+    if (member == QStringLiteral("CreateSession")) {
+        const auto requestHandle = typedArg<QDBusObjectPath>(args, 0);
+        const auto sessionHandle = typedArg<QDBusObjectPath>(args, 1);
+        const auto appId = typedArg<QString>(args, 2);
+        const auto options = typedArg<QVariantMap>(args, 3);
+        if (args.size() != 4 || !requestHandle || !sessionHandle || !appId || !options) {
+            return error(message, QDBusError::InvalidArgs, QStringLiteral("invalid CreateSession arguments"));
+        }
+
+        const QString path = sessionHandle->path();
+        if (!isSessionPath(path)) {
+            return error(message, QDBusError::InvalidObjectPath, QStringLiteral("invalid session handle path"));
+        }
+        if (!security::isPlausibleAppId(*appId)) {
+            return error(message, QDBusError::InvalidArgs, QStringLiteral("invalid app id"));
+        }
+        if (m_sessions.contains(path)) {
+            return error(message, QDBusError::InvalidArgs, QStringLiteral("session handle already exists"));
+        }
+        if (m_sessions.size() >= security::kMaxSessions) {
+            return error(message, QDBusError::LimitsExceeded, QStringLiteral("too many active sessions"));
+        }
+
+        Session session;
+        session.owner = message.service();
+        session.appId = security::normalizedAppId(*appId);
+        session.clientOwner = security::senderBusNameFromSessionPath(path).value_or(QString());
+        if (!session.clientOwner.isEmpty() && !connection.interface()->isServiceRegistered(session.clientOwner).value())
+            return response(message, 2);
+        watchSessionOwners(session, connection);
+        m_sessions.insert(path, session);
+
+        QVariantMap results;
+        results.insert(QStringLiteral("session"), path);
+        results.insert(QStringLiteral("session_id"), path);
+        return response(message, 0, results);
+    }
+
+    if (member == QStringLiteral("SelectDevices")) {
+        const auto sessionHandle = typedArg<QDBusObjectPath>(args, 1);
+        const auto options = typedArg<QVariantMap>(args, 3);
+        if (args.size() != 4 || !typedArg<QDBusObjectPath>(args, 0) || !sessionHandle || !typedArg<QString>(args, 2) || !options) {
+            return error(message, QDBusError::InvalidArgs, QStringLiteral("invalid SelectDevices arguments"));
+        }
+
+        auto session = m_sessions.find(sessionHandle->path());
+        if (session == m_sessions.end()) {
+            return response(message, 2);
+        }
+        if (!isSessionOwner(message, *session)) {
+            return error(message, QDBusError::AccessDenied, QStringLiteral("session belongs to another D-Bus caller"));
+        }
+
+        if (session->started) {
+            return error(message, QDBusError::InvalidArgs, QStringLiteral("devices cannot be selected after Start"));
+        }
+
+        const auto requestedTypes = uintOption(*options, QStringLiteral("types"), kSupportedDevices);
+        if (!requestedTypes) {
+            return error(message, QDBusError::InvalidArgs, QStringLiteral("invalid device type mask"));
+        }
+
+        const auto types = *requestedTypes & kSupportedDevices;
+        if (!types) {
+            return response(message, 2, {{QStringLiteral("error"), QStringLiteral("no supported devices selected")}});
+        }
+        session->requestedTypes = types;
+        session->devicesSelected = true;
+        return response(message, 0);
+    }
+
+    if (member == QStringLiteral("Start")) {
+        const auto sessionHandle = typedArg<QDBusObjectPath>(args, 1);
+        const auto appId = typedArg<QString>(args, 2);
+        if (args.size() != 5 || !typedArg<QDBusObjectPath>(args, 0) || !sessionHandle || !appId || !typedArg<QString>(args, 3) ||
+            !typedArg<QVariantMap>(args, 4)) {
+            return error(message, QDBusError::InvalidArgs, QStringLiteral("invalid Start arguments"));
+        }
+
+        auto session = m_sessions.find(sessionHandle->path());
+        if (session == m_sessions.end()) {
+            return response(message, 2);
+        }
+        if (!isSessionOwner(message, *session)) {
+            return error(message, QDBusError::AccessDenied, QStringLiteral("session belongs to another D-Bus caller"));
+        }
+
+        if (!session->devicesSelected) {
+            return response(message, 2, {{QStringLiteral("error"), QStringLiteral("devices were not selected")}});
+        }
+        const QString effectiveApp = appId->isEmpty() ? session->appId : security::normalizedAppId(*appId);
+        if (!isAllowedApp(effectiveApp, sessionHandle->path(), connection)) {
+            qWarning() << "refusing RemoteDesktop session for app id" << safeForLog(effectiveApp);
+            return response(message, 1, {{QStringLiteral("error"), QStringLiteral("app id is not allowed")}});
+        }
+        if (!m_input.ensureReady()) {
+            qWarning() << "failed to initialize Wayland input:" << m_input.lastError();
+            return response(message, 2, {{QStringLiteral("error"), QStringLiteral("input backend unavailable")}});
+        }
+
+        session->appId = effectiveApp;
+        session->started = true;
+        QVariantMap results;
+        results.insert(QStringLiteral("devices"), session->requestedTypes & kSupportedDevices);
+        results.insert(QStringLiteral("clipboard_enabled"), false);
+        return response(message, 0, results);
+    }
+
+    return error(message, QDBusError::UnknownMethod, QStringLiteral("unknown request method"));
 }
 
 bool PortalBackend::handleSession(const QDBusMessage& message, const QDBusConnection& connection) {
@@ -756,14 +845,6 @@ QVariantMap PortalBackend::propertiesFor(const QString& interface) const {
         map.insert(QStringLiteral("version"), 1u);
     }
     return map;
-}
-
-bool PortalBackend::ensureInputReady(const QDBusMessage& message, const QDBusConnection& connection) {
-    if (m_input.ensureReady())
-        return true;
-    qWarning() << "failed to initialize Wayland input:" << m_input.lastError();
-    sendPortalRequestResponse(connection, response(message, 2, {{QStringLiteral("error"), QStringLiteral("input backend unavailable")}}));
-    return false;
 }
 
 bool PortalBackend::sendInputResult(const QDBusMessage& message, const QDBusConnection& connection, bool ok) {

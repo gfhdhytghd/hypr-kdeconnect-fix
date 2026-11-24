@@ -28,12 +28,18 @@ struct PointerSample {
   uint32_t code, state;
   bool alt;
 };
+struct AxisSample {
+  uint32_t axis;
+  double value;
+  bool stopped;
+};
 struct Capture {
   std::mutex mutex;
   std::vector<Key> keys;
   std::vector<uint32_t> mods;
   std::vector<xkb_keysym_t> symbols;
   std::vector<PointerSample> pointerSamples;
+  std::vector<AxisSample> axes;
   xkb_state* state = nullptr;
   int maps = 0;
   bool mapError = false;
@@ -102,10 +108,16 @@ void button(wl_client *, wl_resource *, uint32_t, uint32_t code, uint32_t state)
   std::lock_guard lock(capture.mutex);
   capture.pointerSamples.push_back({false, code, state, altActive()});
 }
-void axis(wl_client *, wl_resource *, uint32_t, uint32_t, wl_fixed_t) {}
+void axis(wl_client *, wl_resource *, uint32_t, uint32_t axis, wl_fixed_t value) {
+  std::lock_guard lock(capture.mutex);
+  capture.axes.push_back({axis, wl_fixed_to_double(value), false});
+}
 void frame(wl_client *, wl_resource *) { ++capture.frames; }
 void source(wl_client *, wl_resource *, uint32_t) {}
-void stop(wl_client *, wl_resource *, uint32_t, uint32_t) {}
+void stop(wl_client *, wl_resource *, uint32_t, uint32_t axis) {
+  std::lock_guard lock(capture.mutex);
+  capture.axes.push_back({axis, 0, true});
+}
 void discrete(wl_client *, wl_resource *, uint32_t, uint32_t, wl_fixed_t,
               int32_t) {}
 const struct zwlr_virtual_pointer_v1_interface pointerImpl = {

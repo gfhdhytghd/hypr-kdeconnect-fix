@@ -21,6 +21,9 @@
 namespace {
 QSet<uint32_t> keys, buttons;
 int inputEvents = 0;
+bool inputReady = true;
+double lastAxisX = 0, lastAxisY = 0;
+bool stoppedX = false, stoppedY = false;
 void check(bool value, const char* message) {
     if (!value)
         throw std::runtime_error(message);
@@ -43,17 +46,24 @@ WaylandInput::~WaylandInput() = default;
 std::optional<ResolvedKey> WaylandInput::resolveKeysym(std::uint32_t symbol) {
     return m_keyResolver.resolveOrExtend(symbol, m_pressedKeycodes, m_xkbState);
 }
-bool WaylandInput::ensureReady() { return true; }
-QString WaylandInput::lastError() const { return {}; }
+bool WaylandInput::ensureReady() { return inputReady; }
+QString WaylandInput::lastError() const { return QStringLiteral("test Wayland display unavailable"); }
 QRect WaylandInput::logicalBounds() const { return {0, 0, 1920, 1080}; }
 bool WaylandInput::pointerMotion(double, double) { ++inputEvents; return true; }
-bool WaylandInput::pointerMotionAbsolute(double, double) { ++inputEvents; return true; }
+bool WaylandInput::pointerMotionAbsolute(double, double, std::optional<QSize>) { ++inputEvents; return true; }
 bool WaylandInput::pointerButton(uint32_t code, bool pressed) {
     ++inputEvents;
     if (pressed) buttons.insert(code); else buttons.remove(code);
     return true;
 }
-bool WaylandInput::pointerAxis(double, double) { ++inputEvents; return true; }
+bool WaylandInput::pointerAxis(double dx, double dy, bool stopX, bool stopY) {
+    ++inputEvents;
+    lastAxisX = dx;
+    lastAxisY = dy;
+    stoppedX = stopX;
+    stoppedY = stopY;
+    return true;
+}
 bool WaylandInput::pointerAxisDiscrete(uint32_t, int) { ++inputEvents; return true; }
 bool WaylandInput::keyboardKeycode(uint32_t code, bool pressed, bool) {
     ++inputEvents;
@@ -66,6 +76,7 @@ bool WaylandInput::keyboardKeysym(uint32_t, bool) { ++inputEvents; return true; 
 namespace {
 const QString desktop = QStringLiteral("/org/freedesktop/portal/desktop");
 const QString remote = QStringLiteral("org.freedesktop.impl.portal.RemoteDesktop");
+const QString requestInterface = QStringLiteral("org.freedesktop.impl.portal.Request");
 const QString service = QStringLiteral("org.freedesktop.impl.portal.desktop.test");
 
 struct EisClient {
@@ -245,10 +256,14 @@ void testRevocation(Portal& portal) {
 
     const auto pendingPath = portal.create();
     const int pendingFd = portal.connectEis(pendingPath);
-    portal.close(pendingPath);
+    const int replacementFd = portal.connectEis(pendingPath);
     pollfd pending{pendingFd, POLLIN, 0};
-    check(poll(&pending, 1, 1000) == 1 && (pending.revents & POLLHUP), "pending handshake fd closed");
+    check(poll(&pending, 1, 1000) == 1 && (pending.revents & POLLHUP), "retry revokes pending handshake fd");
     ::close(pendingFd);
+    portal.close(pendingPath);
+    pollfd replacement{replacementFd, POLLIN, 0};
+    check(poll(&replacement, 1, 1000) == 1 && (replacement.revents & POLLHUP), "close revokes replacement handshake fd");
+    ::close(replacementFd);
 }
 
 void testNotifyOwnership(Portal& portal) {
@@ -366,6 +381,74 @@ void testDeviceGrants(Portal& portal) {
     }
 }
 
+void testRequestCancellation(Portal& portal) {
+    QString sender = portal.owner.baseService().mid(1);
+    sender.replace('.', '_');
+    const auto requestPath = desktop + "/request/" + sender + "/cancel";
+    const auto sessionPath = desktop + "/session/" + sender + "/cancel";
+    const auto request = QVariant::fromValue(QDBusObjectPath(requestPath));
+    const auto session = QVariant::fromValue(QDBusObjectPath(sessionPath));
+    const QString app = QStringLiteral("org.kde.kdeconnect");
+    const QList<QVariant> createArgs{request, session, app, QVariantMap{}};
+    const QList<QVariant> selectArgs{request, session, app, QVariantMap{{"types", 3u}}};
+    const QList<QVariant> startArgs{request, session, app, QString(), QVariantMap{}};
+    const auto cancel = [&](const QString& method, const QList<QVariant>& args) {
+        auto message = QDBusMessage::createMethodCall(service, desktop, remote, method);
+        message.setArguments(args);
+        auto pending = portal.frontend.asyncCall(message, 3000);
+        const auto closed = portal.call(requestPath, requestInterface, "Close");
+        check(closed.type() == QDBusMessage::ReplyMessage, "Request.Close succeeds before delayed commit");
+        pending.waitForFinished();
+        check(pending.reply().type() == QDBusMessage::ReplyMessage &&
+              pending.reply().arguments().value(0).toUInt() == 1, "pending method gets cancelled response");
+    };
+
+    cancel("CreateSession", createArgs);
+    Portal::success(portal.call(desktop, remote, "CreateSession", createArgs));
+    cancel("SelectDevices", selectArgs);
+    const auto startWithoutSelect = portal.call(desktop, remote, "Start", startArgs);
+    check(startWithoutSelect.type() == QDBusMessage::ReplyMessage &&
+          startWithoutSelect.arguments().value(0).toUInt() == 2, "cancelled SelectDevices leaves session unselected");
+    Portal::success(portal.call(desktop, remote, "SelectDevices", selectArgs));
+    cancel("Start", startArgs);
+    const QList<QVariant> connectArgs{session, app, QVariantMap{}};
+    check(portal.call(desktop, remote, "ConnectToEIS", connectArgs).errorName() ==
+          "org.freedesktop.DBus.Error.InvalidArgs", "cancelled Start leaves session stopped");
+
+    inputReady = false;
+    const auto failedStart = portal.call(desktop, remote, "Start", startArgs);
+    check(failedStart.type() == QDBusMessage::ReplyMessage &&
+          failedStart.arguments().value(0).toUInt() == 2, "failed Wayland Start reports portal failure");
+    inputReady = true;
+    Portal::success(portal.call(desktop, remote, "Start", startArgs));
+
+    inputReady = false;
+    check(portal.call(desktop, remote, "ConnectToEIS", connectArgs).errorName() ==
+          "org.freedesktop.DBus.Error.Failed", "failed Wayland ConnectToEIS returns a D-Bus error");
+    inputReady = true;
+    {
+        EisClient client(portal.connectEis(sessionPath));
+        client.discover();
+        check(portal.call(desktop, remote, "ConnectToEIS", connectArgs).type() == QDBusMessage::ErrorMessage,
+              "do not replace a live EIS connection");
+        client.key(KEY_LEFTCTRL, true);
+        waitFor([&] { return keys.contains(KEY_LEFTCTRL); }, [&] { client.pump(); }, "hold Ctrl before EIS disconnect");
+    }
+    waitFor([&] { return keys.isEmpty(); }, [] { QCoreApplication::processEvents(); }, "EIS disconnect releases Ctrl");
+    EisClient replacement(portal.connectEis(sessionPath));
+    replacement.discover();
+    replacement.key(KEY_B, true);
+    waitFor([&] { return keys.contains(KEY_B); }, [&] { replacement.pump(); }, "EIS reconnect on the same session");
+    portal.close(sessionPath);
+
+    const auto scrollPath = portal.create(2);
+    const auto scroll = portal.call(desktop, remote, "NotifyPointerAxis",
+        {QVariant::fromValue(QDBusObjectPath(scrollPath)), QVariantMap{{"finish", true}}, 0.1, -0.2});
+    check(scroll.type() == QDBusMessage::ReplyMessage && lastAxisX == 0.1 && lastAxisY == -0.2 &&
+          stoppedX && stoppedY, "NotifyPointerAxis forwards finish and fractional deltas");
+    portal.close(scrollPath);
+}
+
 void testOwnerLoss(Portal& portal) {
     const auto path = portal.create();
     EisClient client(portal.connectEis(path));
@@ -404,6 +487,7 @@ int main(int argc, char** argv) {
         testRateLimitReleases(portal);
         testDeviceGrants(portal);
         testOwnerLoss(portal);
+        testRequestCancellation(portal);
         std::cout << "Portal session EIS lifetime tests passed\n";
         return 0;
     } catch (const std::exception& error) {

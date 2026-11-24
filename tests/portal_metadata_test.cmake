@@ -22,8 +22,11 @@ foreach(desktop wlroots Hyprland sway Wayfire river phosh niri labwc umbriel)
 endforeach()
 
 file(READ "${dbus_service_file}" dbus_service_content)
-set(expected_exec "Exec=${HKCF_INSTALL_FULL_BINDIR}/hypr-kdeconnect-portal")
-if(NOT dbus_service_content MATCHES "${expected_exec}")
+string(REGEX MATCH "(^|\n)Exec=([^\n]+)" dbus_exec_line "${dbus_service_content}")
+string(REPLACE "\\\\" "\\" dbus_exec "${CMAKE_MATCH_2}")
+separate_arguments(dbus_exec UNIX_COMMAND "${dbus_exec}")
+set(expected_exec "${HKCF_INSTALL_FULL_BINDIR}/hypr-kdeconnect-portal")
+if(NOT dbus_exec STREQUAL expected_exec)
   message(FATAL_ERROR "D-Bus service Exec does not match install bindir: expected ${expected_exec}")
 endif()
 if(NOT dbus_service_content MATCHES "SystemdService=hypr-kdeconnect-portal\\.service")
@@ -31,6 +34,16 @@ if(NOT dbus_service_content MATCHES "SystemdService=hypr-kdeconnect-portal\\.ser
 endif()
 
 file(READ "${systemd_service_file}" systemd_service_content)
+string(REPLACE "\\" "\\\\" expected_systemd "${expected_exec}")
+string(REPLACE "\"" "\\\"" expected_systemd "${expected_systemd}")
+string(REPLACE "%" "%%" expected_systemd "${expected_systemd}")
+string(FIND "${systemd_service_content}" "\nExecStart=:\"${expected_systemd}\"\n" exec_start)
+if(exec_start LESS 0)
+  string(FIND "${systemd_service_content}" "\nExecStart=:/bin/sh -c \"exec \\\"$1\\\"\" sh \"${expected_systemd}\"\n" exec_start)
+  if(exec_start LESS 0)
+    message(FATAL_ERROR "systemd ExecStart does not quote the install path")
+  endif()
+endif()
 foreach(required
   "Type=dbus"
   "BusName=org.freedesktop.impl.portal.desktop.hypr_kdeconnect"

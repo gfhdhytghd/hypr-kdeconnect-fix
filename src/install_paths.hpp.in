@@ -1,0 +1,3 @@
+#pragma once
+
+#define HKCF_DESKFLOW_EXECUTABLE "@HKCF_DESKFLOW_CPP@"

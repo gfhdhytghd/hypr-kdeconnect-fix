@@ -76,8 +76,10 @@ disconnect. The tests do not connect to a compositor; a live check of this
 rebased revision remains pending.
 
 The bridge provides input only. It does not expose the Clipboard portal or
-enable file transfers. Multi-monitor and scaled-output layouts need further
-live validation: the current backend uses the first advertised output.
+enable file transfers. The EIS absolute region spans the logical desktop and uses the top-left of
+the output layout as its origin. Multi-monitor and scaled-output layouts
+still need live validation. This backend does not supply ScreenCast stream
+mappings.
 Keyboard layout selection still follows the backend's default XKB keymap.
 
 To roll back, stop `hypr-kdeconnect-portal.service`, restore the previous portal

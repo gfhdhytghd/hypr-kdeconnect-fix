@@ -103,6 +103,7 @@ set(PROTOCOL_SOURCES)
 foreach(PROTOCOL_NAME
   virtual-keyboard-unstable-v1
   wlr-virtual-pointer-unstable-v1
+  xdg-output-unstable-v1
 )
   set(PROTOCOL_XML ${CMAKE_CURRENT_SOURCE_DIR}/protocols/${PROTOCOL_NAME}.xml)
   set(PROTOCOL_HEADER ${CMAKE_CURRENT_BINARY_DIR}/protocols/${PROTOCOL_NAME}-client-protocol.h)
@@ -150,9 +151,10 @@ target_link_libraries(hypr-kdeconnect-portal PRIVATE
 set(HKCF_DESKFLOW_EXECUTABLE "${CMAKE_INSTALL_PREFIX}/bin/deskflow-core"
   CACHE FILEPATH "Additional exact Deskflow core executable allowed for native portal sessions"
 )
-target_compile_definitions(hypr-kdeconnect-portal PRIVATE
-  HKCF_DESKFLOW_EXECUTABLE="${HKCF_DESKFLOW_EXECUTABLE}"
-)
+string(REPLACE "\\" "\\\\" HKCF_DESKFLOW_CPP "${HKCF_DESKFLOW_EXECUTABLE}")
+string(REPLACE "\"" "\\\"" HKCF_DESKFLOW_CPP "${HKCF_DESKFLOW_CPP}")
+configure_file(src/install_paths.hpp.in install_paths.hpp @ONLY)
+target_include_directories(hypr-kdeconnect-portal PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 hkcf_apply_target_defaults(hypr-kdeconnect-portal)
 
 if(BUILD_TESTING)
@@ -212,7 +214,7 @@ if(BUILD_TESTING)
 
   pkg_check_modules(WAYLAND_SERVER REQUIRED IMPORTED_TARGET wayland-server>=1.20)
   set(TEST_SERVER_HEADERS)
-  foreach(PROTOCOL_NAME virtual-keyboard-unstable-v1 wlr-virtual-pointer-unstable-v1)
+  foreach(PROTOCOL_NAME virtual-keyboard-unstable-v1 wlr-virtual-pointer-unstable-v1 xdg-output-unstable-v1)
     set(SERVER_HEADER ${CMAKE_CURRENT_BINARY_DIR}/protocols/${PROTOCOL_NAME}-server-protocol.h)
     add_custom_command(OUTPUT ${SERVER_HEADER}
       COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/protocols
@@ -279,8 +281,7 @@ if(BUILD_TESTING)
     src/input_state.cpp
     src/key_resolver.cpp
   )
-  target_include_directories(portal-session-test PRIVATE src)
-  target_compile_definitions(portal-session-test PRIVATE HKCF_DESKFLOW_EXECUTABLE="${HKCF_DESKFLOW_EXECUTABLE}")
+  target_include_directories(portal-session-test PRIVATE src ${CMAKE_CURRENT_BINARY_DIR})
   target_link_libraries(portal-session-test PRIVATE
     Qt6::Core Qt6::DBus hkcf-libeis hkcf-libei
     PkgConfig::XKBCOMMON PkgConfig::WAYLAND_CLIENT
@@ -293,6 +294,25 @@ if(BUILD_TESTING)
   set_tests_properties(portal-session-test PROPERTIES TIMEOUT 30)
 
 endif()
+
+set(HKCF_PORTAL_EXECUTABLE "${CMAKE_INSTALL_FULL_BINDIR}/hypr-kdeconnect-portal")
+# systemd unquotes C escapes and expands specifiers. D-Bus uses shell quoting.
+string(REPLACE "\\" "\\\\" HKCF_SYSTEMD_EXEC "${HKCF_PORTAL_EXECUTABLE}")
+string(REPLACE "\"" "\\\"" HKCF_SYSTEMD_EXEC "${HKCF_SYSTEMD_EXEC}")
+string(REPLACE "%" "%%" HKCF_SYSTEMD_EXEC "${HKCF_SYSTEMD_EXEC}")
+set(HKCF_SYSTEMD_COMMAND ":\"${HKCF_SYSTEMD_EXEC}\"")
+# Some valid file names are rejected as the executable token by systemd.
+# Pass those names as an argument to a fixed exec command.
+foreach(character "\"" "'" "\\" "*" "?" "[" "]")
+  string(FIND "${HKCF_PORTAL_EXECUTABLE}" "${character}" special)
+  if(NOT special EQUAL -1)
+    set(HKCF_SYSTEMD_COMMAND ":/bin/sh -c \"exec \\\"$1\\\"\" sh \"${HKCF_SYSTEMD_EXEC}\"")
+    break()
+  endif()
+endforeach()
+string(REPLACE "'" "'\\''" HKCF_DBUS_EXEC "${HKCF_PORTAL_EXECUTABLE}")
+# The service file parser unescapes the value before shell tokenization.
+string(REPLACE "\\" "\\\\" HKCF_DBUS_EXEC "${HKCF_DBUS_EXEC}")
 
 configure_file(data/hypr-kdeconnect.portal.in hypr-kdeconnect.portal @ONLY)
 configure_file(data/org.freedesktop.impl.portal.desktop.hypr_kdeconnect.service.in

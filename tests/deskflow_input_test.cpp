@@ -5,6 +5,9 @@
 
 #include <QCoreApplication>
 #include <QElapsedTimer>
+#include <QDir>
+#include <cmath>
+#include <unistd.h>
 #include <QThread>
 #include <QVector>
 #include <QSet>
@@ -15,6 +18,11 @@
 
 namespace {
 QVector<QPair<uint32_t, int>> scrolls;
+struct SmoothScroll {
+    double dx, dy;
+    bool stopX, stopY;
+};
+QVector<SmoothScroll> smoothScrolls;
 QSet<uint32_t> keys;
 QVector<QPair<uint32_t, bool>> keyEvents;
 QSet<uint32_t> buttons;
@@ -22,6 +30,7 @@ std::int64_t resolverTimeMs = 0;
 bool failPress = false;
 uint32_t rejectedPressCode = 0;
 double absoluteX = -1, absoluteY = -1;
+QRect testBounds(-1920, -120, 3200, 1200);
 void check(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
 }
@@ -35,11 +44,29 @@ WaylandInput::~WaylandInput() = default;
 std::optional<ResolvedKey> WaylandInput::resolveKeysym(std::uint32_t symbol) {
     return m_keyResolver.resolveOrExtend(symbol, m_pressedKeycodes, m_xkbState);
 }
-QRect WaylandInput::logicalBounds() const { return {0, 0, 1920, 1080}; }
+bool WaylandInput::ensureReady() {
+    if (m_lastPublishedBounds != testBounds) {
+        m_lastPublishedBounds = testBounds;
+        if (m_layoutChanged)
+            m_layoutChanged();
+    }
+    return true;
+}
+QRect WaylandInput::logicalBounds() const { return testBounds; }
 bool WaylandInput::pointerMotion(double, double) { return true; }
-bool WaylandInput::pointerMotionAbsolute(double x, double y) { absoluteX = x; absoluteY = y; return true; }
+bool WaylandInput::pointerMotionAbsolute(double x, double y, std::optional<QSize> extent) {
+    if (!ensureReady() || extent != testBounds.size())
+        return false;
+    absoluteX = x;
+    absoluteY = y;
+    return true;
+}
 bool WaylandInput::pointerButton(uint32_t button, bool pressed) {
     if (pressed) buttons.insert(button); else buttons.remove(button);
+    return true;
+}
+bool WaylandInput::pointerAxis(double dx, double dy, bool stopX, bool stopY) {
+    smoothScrolls.append({dx, dy, stopX, stopY});
     return true;
 }
 bool WaylandInput::pointerAxisDiscrete(uint32_t axis, int steps) { scrolls.append({axis, steps}); return true; }
@@ -175,6 +202,10 @@ void testEis() {
                         absolute = ei_device_ref(device);
                     ei_device_start_emulating(device, 1);
                     break;
+                case EI_EVENT_DEVICE_REMOVED:
+                    if (device == absolute)
+                        absolute = ei_device_unref(absolute);
+                    break;
                 case EI_EVENT_DISCONNECT: disconnected = true; break;
                 default: break;
                 }
@@ -191,10 +222,25 @@ void testEis() {
     check(ei_device_has_capability(absolute, EI_DEVICE_CAP_BUTTON), "absolute pointer buttons");
     check(ei_device_has_capability(absolute, EI_DEVICE_CAP_SCROLL), "absolute pointer scroll");
     auto* region = ei_device_get_region(absolute, 0);
-    check(region && ei_region_get_physical_scale(region) == 1.0, "absolute physical scale");
-    ei_device_pointer_motion_absolute(absolute, 400, 300);
-    ei_device_frame(absolute, ei_now(client));
-    waitFor([&] { return absoluteX == 400 && absoluteY == 300; }, "absolute motion forwarding");
+    check(region && ei_region_get_x(region) == 0 && ei_region_get_y(region) == 0 &&
+          ei_region_get_width(region) == 3200 && ei_region_get_height(region) == 1200, "desktop-local absolute region");
+    for (int x : {480, 960, 1440, 2400}) {
+        ei_device_pointer_motion_absolute(absolute, x, 360);
+        ei_device_frame(absolute, ei_now(client));
+        waitFor([&] { return absoluteX == x && absoluteY == 360; }, "EIS forwards layout-local absolute coordinates");
+    }
+    ei_device_scroll_delta(pointer, 0.1, -0.2);
+    ei_device_frame(pointer, ei_now(client));
+    waitFor([&] { return smoothScrolls.size() == 1; }, "smooth scroll stays continuous");
+    check(std::abs(smoothScrolls.first().dx - 0.1) < 0.002 && std::abs(smoothScrolls.first().dy + 0.2) < 0.002 &&
+          scrolls.isEmpty(), "smooth scroll is not converted to wheel steps");
+    ei_device_scroll_stop(pointer, true, false);
+    ei_device_frame(pointer, ei_now(client));
+    waitFor([&] { return smoothScrolls.size() == 2; }, "smooth scroll stops");
+    check(smoothScrolls.last().stopX && !smoothScrolls.last().stopY, "smooth stop preserves the other axis");
+    ei_device_scroll_stop(pointer, false, true);
+    ei_device_frame(pointer, ei_now(client));
+    waitFor([&] { return smoothScrolls.size() == 3; }, "end vertical smooth scroll");
     const auto wheel = [&](int x, int y, uint32_t axis, int steps) {
         const auto before = scrolls.size();
         ei_device_scroll_discrete(pointer, x, y);
@@ -381,19 +427,44 @@ void testEis() {
     ei_device_frame(keyboard, ei_now(client));
     waitFor([&] { return keys.contains(KEY_LEFTCTRL); }, "second emulation");
     auto* seat = ei_seat_ref(ei_device_get_seat(keyboard));
+    const auto countKeymapFds = [] {
+        const QDir fdDir(QStringLiteral("/proc/self/fd"));
+        int count = 0;
+        for (const auto& entry : fdDir.entryList(QDir::AllEntries | QDir::System | QDir::NoDotAndDotDot)) {
+            char target[256];
+            const auto length = readlink(qPrintable(fdDir.filePath(entry)), target, sizeof(target));
+            if (length > 0 && QByteArrayView(target, length).contains("hypr-kdeconnect-eis-keymap"))
+                ++count;
+        }
+        return count;
+    };
+    const auto fdsBeforeClose = countKeymapFds();
     ei_device_close(keyboard);
     keyboard = ei_device_unref(keyboard);
-    waitFor([&] { return keys.isEmpty(); }, "device close releases held key");
+    waitFor([&] { return keys.isEmpty() && countKeymapFds() == fdsBeforeClose - 2; },
+            "device close releases held key and keymap fd");
     ei_seat_request_device_with_capabilities(seat, EI_DEVICE_CAP_KEYBOARD, nullptr);
     waitFor([&] { return keyboard != nullptr; }, "libei 1.6 keyboard recreation");
     ei_device_keyboard_key(keyboard, KEY_LEFTALT, true);
     ei_device_frame(keyboard, ei_now(client));
     waitFor([&] { return keys.contains(KEY_LEFTALT); }, "recreated keyboard input");
+    ei_device_start_emulating(pointer, 3);
+    // Clear the sender's previous press retained across the emulation stop.
+    ei_device_button_button(pointer, BTN_LEFT, false);
+    ei_device_frame(pointer, ei_now(client));
+    ei_device_button_button(pointer, BTN_LEFT, true);
+    ei_device_frame(pointer, ei_now(client));
+    waitFor([&] { return buttons.contains(BTN_LEFT); }, "pointer holds a button before keyboard unbind");
+    ei_seat_unbind_capabilities(seat, EI_DEVICE_CAP_KEYBOARD, nullptr);
+    keyboard = ei_device_unref(keyboard);
+    waitFor([&] { return !keys.contains(KEY_LEFTALT); }, "keyboard unbind releases a held modifier");
+    check(buttons.contains(BTN_LEFT), "keyboard unbind preserves pointer input");
+    ei_device_button_button(pointer, BTN_LEFT, false);
+    ei_device_frame(pointer, ei_now(client));
+    waitFor([&] { return buttons.isEmpty(); }, "existing pointer remains usable");
+    ei_seat_bind_capabilities(seat, EI_DEVICE_CAP_KEYBOARD, nullptr);
+    waitFor([&] { return keyboard != nullptr; }, "keyboard can be rebound");
     ei_seat_unref(seat);
-    // Dynamic replacements require that no key is held.
-    ei_device_keyboard_key(keyboard, KEY_LEFTALT, false);
-    ei_device_frame(keyboard, ei_now(client));
-    waitFor([&] { return !keys.contains(KEY_LEFTALT); }, "recreated keyboard release");
     // The budget test above filled every dynamic slot; aogonek is remapped to a
     // new slot once the replacement budget has refilled.
     resolverTimeMs += 1000;
@@ -402,6 +473,15 @@ void testEis() {
     ei_device_frame(text, ei_now(client));
     sync();
     check(keys.size() == keysBeforeText + 1, "text hold before disconnect");
+    testBounds = QRect(0, 0, 1600, 900);
+    check(input.ensureReady(), "publish output layout change");
+    waitFor([&] {
+        auto* updated = absolute ? ei_device_get_region(absolute, 0) : nullptr;
+        return updated && ei_region_get_width(updated) == 1600 && ei_region_get_height(updated) == 900;
+    }, "absolute EIS device advertises resized layout");
+    ei_device_pointer_motion_absolute(absolute, 800, 450);
+    ei_device_frame(absolute, ei_now(client));
+    waitFor([&] { return absoluteX == 800 && absoluteY == 450; }, "absolute input uses replacement layout");
     ei_device_unref(text);
     ei_device_unref(keyboard); ei_device_unref(pointer); ei_device_unref(absolute);
     client = ei_unref(client);

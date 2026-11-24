@@ -43,13 +43,28 @@ bool InputState::update(PressedInputs& inputs, const void* owner, std::uint32_t 
     return wasPressed != isPressed(inputs, code);
 }
 
+bool InputState::prepareInput() {
+    const bool ready = m_input.ensureReady();
+    if (m_generation != m_input.generation()) {
+        m_generation = m_input.generation();
+        m_keys.clear();
+        m_buttons.clear();
+        m_keysyms.clear();
+    }
+    return ready;
+}
+
 bool InputState::keyboardKeycode(const void* owner, std::uint32_t code, bool pressed) {
+    return prepareInput() && updateKeycode(owner, code, pressed);
+}
+
+bool InputState::updateKeycode(const void* owner, std::uint32_t code, bool pressed) {
     if (!security::isAllowedKeyboardKeycode(code))
         return false;
     const bool repeated = pressed && m_keys.value(owner).contains(code);
     if (!update(m_keys, owner, code, pressed) && !repeated)
         return true;
-    const bool ok = m_input.keyboardKeycode(code, pressed, repeated);
+    const bool ok = m_generation == m_input.generation() && m_input.keyboardKeycode(code, pressed, repeated);
     // A failure before enqueueing a press must not suppress another owner's
     // next press. Keep holds for requests that were queued before flush failed.
     if (!ok && pressed && !repeated && !m_input.isKeycodePressed(code))
@@ -58,7 +73,7 @@ bool InputState::keyboardKeycode(const void* owner, std::uint32_t code, bool pre
 }
 
 bool InputState::pointerButton(const void* owner, std::uint32_t code, bool pressed) {
-    if (!security::isAllowedPointerButton(code))
+    if (!security::isAllowedPointerButton(code) || !prepareInput())
         return false;
     if (!update(m_buttons, owner, code, pressed))
         return true;
@@ -66,7 +81,7 @@ bool InputState::pointerButton(const void* owner, std::uint32_t code, bool press
 }
 
 bool InputState::keyboardKeysym(const void* owner, std::uint32_t symbol, bool pressed) {
-    if (!security::isAllowedKeysym(symbol))
+    if (!security::isAllowedKeysym(symbol) || !prepareInput())
         return false;
     auto symbols = m_keysyms.find(owner);
     if (!pressed && (symbols == m_keysyms.end() || !symbols->contains(symbol)))
@@ -93,18 +108,18 @@ bool InputState::keyboardKeysym(const void* owner, std::uint32_t symbol, bool pr
         };
         if (!repeated) {
             for (const auto code : key->modifierKeycodes) {
-                if (!keyboardKeycode(key.data(), code, true))
+                if (!updateKeycode(key.data(), code, true))
                     return cancelPress();
             }
         }
-        if (!keyboardKeycode(key.data(), key->evdevKeycode, true))
+        if (!updateKeycode(key.data(), key->evdevKeycode, true))
             return repeated ? false : cancelPress();
         return true;
     }
-    const bool ok = keyboardKeycode(key.data(), key->evdevKeycode, false);
+    const bool ok = updateKeycode(key.data(), key->evdevKeycode, false);
     bool modifiersOk = true;
     for (auto it = key->modifierKeycodes.rbegin(); it != key->modifierKeycodes.rend(); ++it)
-        modifiersOk = keyboardKeycode(key.data(), *it, false) && modifiersOk;
+        modifiersOk = updateKeycode(key.data(), *it, false) && modifiersOk;
     symbols = m_keysyms.find(owner);
     symbols->remove(symbol);
     if (symbols->isEmpty())
@@ -113,7 +128,7 @@ bool InputState::keyboardKeysym(const void* owner, std::uint32_t symbol, bool pr
 }
 
 bool InputState::keyboardText(std::uint32_t symbol) {
-    if (!security::isAllowedKeysym(symbol))
+    if (!security::isAllowedKeysym(symbol) || !prepareInput())
         return false;
     const auto key = m_input.resolveKeysym(symbol);
     if (!key)
@@ -126,22 +141,25 @@ bool InputState::keyboardText(std::uint32_t symbol) {
     bool retriggered = true;
     if (pressed && held) {
         const bool released = m_input.keyboardKeycode(key->evdevKeycode, false, true);
-        retriggered = m_input.keyboardKeycode(key->evdevKeycode, true, true) && released;
+        retriggered = m_generation == m_input.generation() &&
+            m_input.keyboardKeycode(key->evdevKeycode, true, true) && released;
     }
     const bool released = keyboardKeysym(&owner, symbol, false);
     return pressed && retriggered && released;
 }
 
 void InputState::releaseOwner(const void* owner) {
+    if (m_generation != m_input.generation())
+        return;
     const auto symbols = m_keysyms.take(owner);
     for (const auto& key : symbols)
         releaseOwner(key.data());
     for (const auto code : m_keys.take(owner)) {
-        if (!isPressed(m_keys, code))
+        if (m_generation == m_input.generation() && !isPressed(m_keys, code))
             m_input.keyboardKeycode(code, false);
     }
     for (const auto code : m_buttons.take(owner)) {
-        if (!isPressed(m_buttons, code))
+        if (m_generation == m_input.generation() && !isPressed(m_buttons, code))
             m_input.pointerButton(code, false);
     }
 }

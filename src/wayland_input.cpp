@@ -8,15 +8,19 @@
 #include <cstring>
 #include <cstdlib>
 #include <fcntl.h>
+#include <poll.h>
 #include <linux/input-event-codes.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <utility>
 
 #include <QDebug>
+#include <QSocketNotifier>
 
 #include <wayland-client-protocol.h>
 #include <virtual-keyboard-unstable-v1-client-protocol.h>
 #include <wlr-virtual-pointer-unstable-v1-client-protocol.h>
+#include <xdg-output-unstable-v1-client-protocol.h>
 #include <xkbcommon/xkbcommon.h>
 
 namespace {
@@ -29,6 +33,7 @@ constexpr std::uint32_t kKeyboardKeymapFormatXkbV1 = 1;
 constexpr std::uint32_t kPointerAxisVertical = 0;
 constexpr std::uint32_t kPointerAxisHorizontal = 1;
 constexpr std::uint32_t kPointerAxisSourceWheel = 0;
+constexpr std::uint32_t kPointerAxisSourceFinger = WL_POINTER_AXIS_SOURCE_FINGER;
 constexpr double kDiscreteStep = 15.0;
 
 } // namespace
@@ -87,14 +92,6 @@ bool writeAll(int fd, const char* data, std::size_t size) {
     return true;
 }
 
-double normalizedAxisDelta(double value) {
-    if (value == 0.0)
-        return 0.0;
-    if (std::abs(value) < kDiscreteStep)
-        return std::copysign(kDiscreteStep, value);
-    return value;
-}
-
 } // namespace
 
 WaylandInput::WaylandInput() {
@@ -106,13 +103,32 @@ WaylandInput::~WaylandInput() {
 }
 
 bool WaylandInput::ensureReady() {
+    if (m_display) {
+        pollfd socket{wl_display_get_fd(m_display), POLLIN, 0};
+        if (poll(&socket, 1, 0) > 0) {
+            if (socket.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                setError(QStringLiteral("Wayland display disconnected"));
+                cleanup();
+                return false;
+            }
+            if (socket.revents & POLLIN)
+                readEvents();
+        }
+        // If an existing connection failed during this operation, report that
+        // failure before retrying with a fresh device on the next operation.
+        if (!m_display || dispatchFailed())
+            return false;
+    }
     if (m_pointer && m_keyboard)
         return true;
-
     if (!m_display && !connect())
         return false;
-
-    return createDevices();
+    if (!createDevices()) {
+        cleanup();
+        return false;
+    }
+    notifyLayoutChanged();
+    return true;
 }
 
 QString WaylandInput::lastError() const {
@@ -134,7 +150,8 @@ bool WaylandInput::connect() {
     }
 
     wl_registry_add_listener(m_registry, &kRegistryListener, this);
-    if (wl_display_roundtrip(m_display) < 0 || wl_display_roundtrip(m_display) < 0) {
+    if (wl_display_roundtrip(m_display) < 0 || wl_display_roundtrip(m_display) < 0 ||
+        (m_outputManager && wl_display_roundtrip(m_display) < 0)) {
         setError(QStringLiteral("failed to read Wayland registry"));
         cleanup();
         return false;
@@ -158,41 +175,34 @@ bool WaylandInput::connect() {
         return false;
     }
 
+    if (dispatchFailed())
+        return false;
+
+    const int fd = wl_display_get_fd(m_display);
+    m_readNotifier = new QSocketNotifier(fd, QSocketNotifier::Read, &m_notifierOwner);
+    QObject::connect(m_readNotifier, &QSocketNotifier::activated, m_readNotifier, [this] { readEvents(); });
+    m_writeNotifier = new QSocketNotifier(fd, QSocketNotifier::Write, &m_notifierOwner);
+    m_writeNotifier->setEnabled(false);
+    QObject::connect(m_writeNotifier, &QSocketNotifier::activated, m_writeNotifier, [this] { flush(); });
     return true;
 }
 
 bool WaylandInput::createDevices() {
-    if (!m_pointer) {
-        m_pointer = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(m_virtualPointerManager, m_seat);
-    }
-
-    if (!m_keyboard) {
-        m_keyboard = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(m_virtualKeyboardManager, m_seat);
-        if (!m_keyboard) {
-            setError(QStringLiteral("failed to create virtual keyboard"));
-            return false;
-        }
-        if (!sendKeyboardKeymap()) {
-            zwp_virtual_keyboard_v1_destroy(m_keyboard);
-            m_keyboard = nullptr;
-            return false;
-        }
-    }
-
-    if (!m_pointer) {
-        setError(QStringLiteral("failed to create virtual pointer"));
+    m_pointer = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(m_virtualPointerManager, m_seat);
+    m_keyboard = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(m_virtualKeyboardManager, m_seat);
+    if (!m_pointer || !m_keyboard) {
+        setError(QStringLiteral("failed to create Wayland input devices"));
         return false;
     }
+    if (!sendKeyboardKeymap())
+        return false;
 
     zwlr_virtual_pointer_v1_axis_source(m_pointer, kPointerAxisSourceWheel);
-
-    if (!flush())
-        return false;
-    if (wl_display_roundtrip(m_display) < 0) {
+    if (!m_display || wl_display_roundtrip(m_display) < 0) {
         setError(QStringLiteral("failed to sync Wayland input devices"));
         return false;
     }
-    return true;
+    return !dispatchFailed();
 }
 
 bool WaylandInput::sendKeyboardKeymap() {
@@ -235,7 +245,6 @@ bool WaylandInput::sendKeyboardKeymap() {
     // The requests are queued (libwayland duplicated the fd), so the compositor
     // will receive this keymap even if flush() reports backpressure now. Adopt
     // it unconditionally: rolling back here would desynchronize the slot map.
-    flush();
     close(*fd);
     if (m_xkbState)
         xkb_state_unref(m_xkbState);
@@ -244,7 +253,8 @@ bool WaylandInput::sendKeyboardKeymap() {
     m_lastLatched = latched;
     m_lastLocked = locked;
     m_lastGroup = group;
-    return true;
+    flush();
+    return m_display != nullptr;
 }
 
 bool WaylandInput::pointerMotion(double dx, double dy) {
@@ -261,7 +271,7 @@ bool WaylandInput::pointerMotion(double dx, double dy) {
     return flush();
 }
 
-bool WaylandInput::pointerMotionAbsolute(double x, double y) {
+bool WaylandInput::pointerMotionAbsolute(double x, double y, std::optional<QSize> advertisedExtent) {
     const auto safeX = security::boundedFinite(x, security::kMaxAbsoluteCoordinate);
     const auto safeY = security::boundedFinite(y, security::kMaxAbsoluteCoordinate);
     if (!safeX || !safeY) {
@@ -271,16 +281,21 @@ bool WaylandInput::pointerMotionAbsolute(double x, double y) {
     if (!ensureReady())
         return false;
 
-    const QRect bounds = outputBounds();
-    const auto clampedX = static_cast<int>(std::clamp(*safeX - bounds.x(), 0.0, static_cast<double>(std::max(1, bounds.width()))));
-    const auto clampedY = static_cast<int>(std::clamp(*safeY - bounds.y(), 0.0, static_cast<double>(std::max(1, bounds.height()))));
+    auto bounds = outputBounds();
+    if (advertisedExtent) {
+        if (bounds.size() != *advertisedExtent)
+            return false; // The client is still using the pre-resize EIS device.
+        bounds.moveTopLeft({0, 0});
+    }
+    const auto clampedX = static_cast<int>(std::clamp(*safeX - bounds.x(), 0.0, static_cast<double>(bounds.width())));
+    const auto clampedY = static_cast<int>(std::clamp(*safeY - bounds.y(), 0.0, static_cast<double>(bounds.height())));
 
     zwlr_virtual_pointer_v1_motion_absolute(m_pointer,
                                             timeMs(),
                                             static_cast<std::uint32_t>(clampedX),
                                             static_cast<std::uint32_t>(clampedY),
-                                            static_cast<std::uint32_t>(std::max(1, bounds.width())),
-                                            static_cast<std::uint32_t>(std::max(1, bounds.height())));
+                                            static_cast<std::uint32_t>(bounds.width()),
+                                            static_cast<std::uint32_t>(bounds.height()));
     zwlr_virtual_pointer_v1_frame(m_pointer);
     return flush();
 }
@@ -297,7 +312,7 @@ bool WaylandInput::pointerButton(std::uint32_t button, bool pressed) {
     return flush();
 }
 
-bool WaylandInput::pointerAxis(double dx, double dy) {
+bool WaylandInput::pointerAxis(double dx, double dy, bool stopX, bool stopY) {
     const auto safeDx = security::boundedFinite(dx, security::kMaxAxisDelta);
     const auto safeDy = security::boundedFinite(dy, security::kMaxAxisDelta);
     if (!safeDx || !safeDy) {
@@ -307,16 +322,36 @@ bool WaylandInput::pointerAxis(double dx, double dy) {
     if (!ensureReady())
         return false;
 
-    const double dxOut = normalizedAxisDelta(*safeDx);
-    const double dyOut = normalizedAxisDelta(*safeDy);
-    zwlr_virtual_pointer_v1_axis_source(m_pointer, kPointerAxisSourceWheel);
-    if (dxOut != 0.0) {
-        zwlr_virtual_pointer_v1_axis(m_pointer, timeMs(), kPointerAxisHorizontal, wl_fixed_from_double(dxOut));
+    const auto time = timeMs();
+    const auto queueDelta = [&](std::uint32_t axis, double delta, double& remainder) {
+        if (delta == 0)
+            return false;
+        const double total = delta + remainder;
+        const auto value = wl_fixed_from_double(total);
+        remainder = total - wl_fixed_to_double(value);
+        if (!value)
+            return false;
+        zwlr_virtual_pointer_v1_axis(m_pointer, time, axis, value);
+        zwlr_virtual_pointer_v1_axis_source(m_pointer, kPointerAxisSourceFinger);
+        return true;
+    };
+    const bool horizontal = queueDelta(kPointerAxisHorizontal, *safeDx, m_axisRemainderX);
+    const bool vertical = queueDelta(kPointerAxisVertical, *safeDy, m_axisRemainderY);
+    if (horizontal || vertical)
+        zwlr_virtual_pointer_v1_frame(m_pointer);
+
+    if (stopX) {
+        m_axisRemainderX = 0;
+        zwlr_virtual_pointer_v1_axis_stop(m_pointer, time, kPointerAxisHorizontal);
+        zwlr_virtual_pointer_v1_axis_source(m_pointer, kPointerAxisSourceFinger);
     }
-    if (dyOut != 0.0) {
-        zwlr_virtual_pointer_v1_axis(m_pointer, timeMs(), kPointerAxisVertical, wl_fixed_from_double(dyOut));
+    if (stopY) {
+        m_axisRemainderY = 0;
+        zwlr_virtual_pointer_v1_axis_stop(m_pointer, time, kPointerAxisVertical);
+        zwlr_virtual_pointer_v1_axis_source(m_pointer, kPointerAxisSourceFinger);
     }
-    zwlr_virtual_pointer_v1_frame(m_pointer);
+    if (stopX || stopY)
+        zwlr_virtual_pointer_v1_frame(m_pointer);
     return flush();
 }
 
@@ -331,15 +366,15 @@ bool WaylandInput::pointerAxisDiscrete(std::uint32_t axis, int steps) {
     const int boundedSteps = security::clampDiscreteScrollSteps(steps);
     const auto pointerAxis = axis == 1 ? kPointerAxisHorizontal : kPointerAxisVertical;
     if (boundedSteps == 0) {
-        zwlr_virtual_pointer_v1_axis_source(m_pointer, kPointerAxisSourceWheel);
         zwlr_virtual_pointer_v1_axis_stop(m_pointer, timeMs(), pointerAxis);
+        zwlr_virtual_pointer_v1_axis_source(m_pointer, kPointerAxisSourceWheel);
         zwlr_virtual_pointer_v1_frame(m_pointer);
         return flush();
     }
 
     const double value = boundedSteps * kDiscreteStep;
-    zwlr_virtual_pointer_v1_axis_source(m_pointer, kPointerAxisSourceWheel);
     zwlr_virtual_pointer_v1_axis_discrete(m_pointer, timeMs(), pointerAxis, wl_fixed_from_double(value), boundedSteps);
+    zwlr_virtual_pointer_v1_axis_source(m_pointer, kPointerAxisSourceWheel);
     zwlr_virtual_pointer_v1_frame(m_pointer);
     return flush();
 }
@@ -406,9 +441,12 @@ bool WaylandInput::keyboardKeysym(std::uint32_t keysym, bool pressed) {
         setError(QStringLiteral("invalid keyboard keysym"));
         return false;
     }
-    auto held = m_heldKeysyms.find(keysym);
-    if (!pressed && held == m_heldKeysyms.end())
+    if (!pressed && !m_heldKeysyms.contains(keysym))
         return true;
+    if (!ensureReady())
+        return false;
+    auto held = m_heldKeysyms.find(keysym);
+    const auto generation = m_generation;
     const bool repeated = held != m_heldKeysyms.end();
     const auto resolved = repeated ? std::optional<ResolvedKey>(*held) : resolveKeysym(keysym);
     if (!resolved)
@@ -423,6 +461,8 @@ bool WaylandInput::keyboardKeysym(std::uint32_t keysym, bool pressed) {
             for (const auto code : resolved->modifierKeycodes) {
                 if (m_modifierHolds[code]++ == 0)
                     ok = keyboardKeycode(code, true) && ok;
+                if (m_generation != generation)
+                    return false;
             }
             return keyboardKeycode(resolved->evdevKeycode, true) && ok;
         }
@@ -432,11 +472,15 @@ bool WaylandInput::keyboardKeysym(std::uint32_t keysym, bool pressed) {
     if (--m_keysymKeyHolds[resolved->evdevKeycode] == 0) {
         m_keysymKeyHolds.remove(resolved->evdevKeycode);
         ok = keyboardKeycode(resolved->evdevKeycode, false);
+        if (m_generation != generation)
+            return false;
     }
     for (auto it = resolved->modifierKeycodes.rbegin(); it != resolved->modifierKeycodes.rend(); ++it) {
         if (--m_modifierHolds[*it] == 0) {
             m_modifierHolds.remove(*it);
             ok = keyboardKeycode(*it, false) && ok;
+            if (m_generation != generation)
+                return false;
         }
     }
     m_heldKeysyms.remove(keysym);
@@ -444,7 +488,7 @@ bool WaylandInput::keyboardKeysym(std::uint32_t keysym, bool pressed) {
 }
 
 QRect WaylandInput::logicalBounds() const {
-    return outputBounds();
+    return !m_display && m_lastPublishedBounds.isValid() ? m_lastPublishedBounds : outputBounds();
 }
 
 std::uint32_t WaylandInput::timeMs() const {
@@ -452,25 +496,88 @@ std::uint32_t WaylandInput::timeMs() const {
 }
 
 QRect WaylandInput::outputBounds() const {
-    if (m_outputInfo.width > 0 && m_outputInfo.height > 0)
-        return {m_outputInfo.x, m_outputInfo.y, m_outputInfo.width, m_outputInfo.height};
-    return {0, 0, 1920, 1080};
+    QRect bounds;
+    for (const auto& [name, output] : m_outputs) {
+        const auto& geometry = output.current;
+        if (!geometry.logicalSize.isEmpty()) {
+            bounds |= QRect(geometry.logicalPosition, geometry.logicalSize);
+        } else if (!geometry.mode.isEmpty()) {
+            auto size = geometry.mode;
+            if (geometry.transform % 2 == 1)
+                size.transpose();
+            bounds |= QRect(geometry.position, size / geometry.scale);
+        }
+    }
+    return bounds.isEmpty() ? QRect(0, 0, 1920, 1080) : bounds;
+}
+
+void WaylandInput::notifyLayoutChanged() {
+    const auto bounds = outputBounds();
+    if (bounds == m_lastPublishedBounds)
+        return;
+    m_lastPublishedBounds = bounds;
+    if (m_layoutChanged)
+        m_layoutChanged();
+}
+
+bool WaylandInput::dispatchFailed() {
+    if (!m_globalsRemoved && !wl_display_get_error(m_display))
+        return false;
+    setError(m_globalsRemoved ? QStringLiteral("Wayland input global was removed")
+                              : QStringLiteral("Wayland display disconnected or returned a protocol error"));
+    cleanup();
+    return true;
+}
+
+void WaylandInput::readEvents() {
+    if (!m_display)
+        return;
+    while (wl_display_prepare_read(m_display) != 0) {
+        if (wl_display_dispatch_pending(m_display) < 0 || m_globalsRemoved) {
+            dispatchFailed();
+            return;
+        }
+    }
+    wl_display_read_events(m_display);
+    wl_display_dispatch_pending(m_display);
+    if (dispatchFailed())
+        return;
+    notifyLayoutChanged();
+    flush();
 }
 
 bool WaylandInput::flush() {
     if (!m_display)
         return false;
-
-    wl_display_dispatch_pending(m_display);
-    if (wl_display_flush(m_display) < 0) {
-        setError(QStringLiteral("failed to flush Wayland events: %1").arg(QString::fromLocal8Bit(std::strerror(errno))));
-        return false;
+    if (wl_display_flush(m_display) >= 0) {
+        m_writeNotifier->setEnabled(false);
+        return true;
     }
-    wl_display_dispatch_pending(m_display);
-    return true;
+    if (errno == EAGAIN) {
+        m_writeNotifier->setEnabled(true);
+        return true; // The request is queued and the write notifier will retry.
+    }
+    setError(QStringLiteral("failed to flush Wayland events: %1").arg(QString::fromLocal8Bit(std::strerror(errno))));
+    cleanup();
+    return false;
 }
 
 void WaylandInput::cleanup() {
+    for (auto** slot : {&m_readNotifier, &m_writeNotifier}) {
+        if (auto* notifier = std::exchange(*slot, nullptr)) {
+            notifier->setEnabled(false);
+            notifier->deleteLater();
+        }
+    }
+    if (m_pointer || m_keyboard)
+        ++m_generation;
+    m_heldKeysyms.clear();
+    m_modifierHolds.clear();
+    m_keysymKeyHolds.clear();
+    m_pressedKeycodes.clear();
+    m_axisRemainderX = 0;
+    m_axisRemainderY = 0;
+    m_globalsRemoved = false;
     if (m_xkbState) {
         xkb_state_unref(m_xkbState);
         m_xkbState = nullptr;
@@ -491,9 +598,12 @@ void WaylandInput::cleanup() {
         zwlr_virtual_pointer_manager_v1_destroy(m_virtualPointerManager);
         m_virtualPointerManager = nullptr;
     }
-    if (m_output) {
-        wl_output_destroy(m_output);
-        m_output = nullptr;
+    for (auto& [name, output] : m_outputs)
+        destroyOutput(output);
+    m_outputs.clear();
+    if (m_outputManager) {
+        zxdg_output_manager_v1_destroy(m_outputManager);
+        m_outputManager = nullptr;
     }
     if (m_seat) {
         wl_seat_destroy(m_seat);
@@ -519,52 +629,107 @@ void WaylandInput::handleGlobal(void* data, wl_registry* registry, std::uint32_t
     const QString iface = QString::fromLatin1(interface);
 
     if (iface == QStringLiteral("wl_seat") && !self->m_seat) {
+        self->m_seatName = name;
         self->m_seat = static_cast<wl_seat*>(wl_registry_bind(registry, name, &wl_seat_interface, std::min<std::uint32_t>(version, 9)));
     } else if (iface == QStringLiteral("zwlr_virtual_pointer_manager_v1") && !self->m_virtualPointerManager) {
-        self->m_pointerManagerVersion = std::min<std::uint32_t>(version, 2);
-        self->m_virtualPointerManager =
-            static_cast<zwlr_virtual_pointer_manager_v1*>(wl_registry_bind(registry, name, &zwlr_virtual_pointer_manager_v1_interface, self->m_pointerManagerVersion));
+        self->m_pointerManagerName = name;
+        self->m_virtualPointerManager = static_cast<zwlr_virtual_pointer_manager_v1*>(
+            wl_registry_bind(registry, name, &zwlr_virtual_pointer_manager_v1_interface, std::min<std::uint32_t>(version, 2)));
     } else if (iface == QStringLiteral("zwp_virtual_keyboard_manager_v1") && !self->m_virtualKeyboardManager) {
-        self->m_keyboardManagerVersion = std::min<std::uint32_t>(version, 1);
-        self->m_virtualKeyboardManager =
-            static_cast<zwp_virtual_keyboard_manager_v1*>(wl_registry_bind(registry, name, &zwp_virtual_keyboard_manager_v1_interface, self->m_keyboardManagerVersion));
-    } else if (iface == QStringLiteral("wl_output") && !self->m_output) {
-        self->m_output = static_cast<wl_output*>(wl_registry_bind(registry, name, &wl_output_interface, std::min<std::uint32_t>(version, 4)));
-        if (self->m_output)
-            wl_output_add_listener(self->m_output, &kOutputListener, self);
+        self->m_keyboardManagerName = name;
+        self->m_virtualKeyboardManager = static_cast<zwp_virtual_keyboard_manager_v1*>(
+            wl_registry_bind(registry, name, &zwp_virtual_keyboard_manager_v1_interface, 1));
+    } else if (iface == QStringLiteral("wl_output")) {
+        auto& output = self->m_outputs[name];
+        output.proxy = static_cast<wl_output*>(wl_registry_bind(registry, name, &wl_output_interface, std::min<std::uint32_t>(version, 4)));
+        if (output.proxy) {
+            wl_output_add_listener(output.proxy, &kOutputListener, &output);
+            self->bindLogicalOutput(output);
+        }
+    } else if (iface == QStringLiteral("zxdg_output_manager_v1") && version >= 3 && !self->m_outputManager) {
+        self->m_outputManagerName = name;
+        self->m_outputManager = static_cast<zxdg_output_manager_v1*>(
+            wl_registry_bind(registry, name, &zxdg_output_manager_v1_interface, 3));
+        for (auto& [outputName, output] : self->m_outputs)
+            self->bindLogicalOutput(output);
     }
 }
 
-void WaylandInput::handleGlobalRemove(void*, wl_registry*, std::uint32_t) {
-}
-
-void WaylandInput::outputGeometry(void* data,
-                                  wl_output*,
-                                  int32_t x,
-                                  int32_t y,
-                                  int32_t,
-                                  int32_t,
-                                  int32_t,
-                                  const char*,
-                                  const char*,
-                                  int32_t) {
+void WaylandInput::handleGlobalRemove(void* data, wl_registry*, std::uint32_t name) {
     auto* self = static_cast<WaylandInput*>(data);
-    self->m_outputInfo.x = x;
-    self->m_outputInfo.y = y;
+    if (auto it = self->m_outputs.find(name); it != self->m_outputs.end()) {
+        destroyOutput(it->second);
+        self->m_outputs.erase(it);
+    } else if ((self->m_seat && name == self->m_seatName) ||
+               (self->m_virtualPointerManager && name == self->m_pointerManagerName) ||
+               (self->m_virtualKeyboardManager && name == self->m_keyboardManagerName)) {
+        self->m_globalsRemoved = true;
+    } else if (self->m_outputManager && name == self->m_outputManagerName) {
+        // Existing xdg-output objects remain valid after manager removal.
+        zxdg_output_manager_v1_destroy(self->m_outputManager);
+        self->m_outputManager = nullptr;
+    }
 }
 
-void WaylandInput::outputMode(void* data, wl_output*, std::uint32_t flags, int32_t width, int32_t height, int32_t) {
+void WaylandInput::bindLogicalOutput(OutputInfo& output) {
+    if (!m_outputManager || !output.proxy || wl_output_get_version(output.proxy) < 2 || output.xdgOutput)
+        return;
+    static const zxdg_output_v1_listener listener = {
+        .logical_position = logicalPosition,
+        .logical_size = logicalSize,
+        .done = [](void*, zxdg_output_v1*) {},
+        .name = [](void*, zxdg_output_v1*, const char*) {},
+        .description = [](void*, zxdg_output_v1*, const char*) {},
+    };
+    output.xdgOutput = zxdg_output_manager_v1_get_xdg_output(m_outputManager, output.proxy);
+    if (output.xdgOutput)
+        zxdg_output_v1_add_listener(output.xdgOutput, &listener, &output);
+}
+
+void WaylandInput::destroyOutput(OutputInfo& output) {
+    if (output.xdgOutput)
+        zxdg_output_v1_destroy(output.xdgOutput);
+    if (!output.proxy)
+        return;
+    if (wl_output_get_version(output.proxy) >= WL_OUTPUT_RELEASE_SINCE_VERSION)
+        wl_output_release(output.proxy);
+    else
+        wl_output_destroy(output.proxy);
+}
+
+void WaylandInput::outputGeometry(void* data, wl_output* output, int32_t x, int32_t y, int32_t, int32_t,
+                                  int32_t, const char*, const char*, int32_t transform) {
+    auto& info = *static_cast<OutputInfo*>(data);
+    info.pending.position = {x, y};
+    info.pending.transform = transform;
+    if (wl_output_get_version(output) < 2)
+        info.current = info.pending;
+}
+
+void WaylandInput::outputMode(void* data, wl_output* output, std::uint32_t flags, int32_t width, int32_t height, int32_t) {
     if (!(flags & WL_OUTPUT_MODE_CURRENT))
         return;
-    auto* self = static_cast<WaylandInput*>(data);
-    self->m_outputInfo.width = width;
-    self->m_outputInfo.height = height;
+    auto& info = *static_cast<OutputInfo*>(data);
+    info.pending.mode = {width, height};
+    if (wl_output_get_version(output) < 2)
+        info.current = info.pending;
 }
 
-void WaylandInput::outputDone(void*, wl_output*) {
+void WaylandInput::outputDone(void* data, wl_output*) {
+    auto& info = *static_cast<OutputInfo*>(data);
+    info.current = info.pending;
 }
 
-void WaylandInput::outputScale(void*, wl_output*, int32_t) {
+void WaylandInput::outputScale(void* data, wl_output*, int32_t factor) {
+    static_cast<OutputInfo*>(data)->pending.scale = std::max(1, factor);
+}
+
+void WaylandInput::logicalPosition(void* data, zxdg_output_v1*, int32_t x, int32_t y) {
+    static_cast<OutputInfo*>(data)->pending.logicalPosition = {x, y};
+}
+
+void WaylandInput::logicalSize(void* data, zxdg_output_v1*, int32_t width, int32_t height) {
+    static_cast<OutputInfo*>(data)->pending.logicalSize = {width, height};
 }
 
 void WaylandInput::outputName(void*, wl_output*, const char*) {
