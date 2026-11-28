@@ -82,6 +82,54 @@ still need live validation. This backend does not supply ScreenCast stream
 mappings.
 Keyboard layout selection still follows the backend's default XKB keymap.
 
+## Native client refused with an empty app id
+
+If the journal shows `refusing RemoteDesktop session for app id ""` although
+`HKCF_DESKFLOW_EXECUTABLE` names the client's resolved executable (for
+example `/opt/Synergy/synergy-core` for Synergy 3), the backend probably could
+not read `/proc/<pid>/exe` of the client.
+
+The shipped user unit sets `PrivateTmp=`, `ProtectSystem=` and
+`ProtectHome=`. In a per-user systemd instance, each of these implicitly
+enables `PrivateUsers=`, so the backend runs in its own user namespace.
+The kernel's ptrace read check for `/proc/<pid>/exe` requires the same user
+namespace (or `CAP_SYS_PTRACE` in the target's namespace), even when both
+processes have the same uid. The `readlink()` call fails with `EACCES`, the
+executable path is empty and the session is refused. Compare
+`readlink /proc/<backend-pid>/ns/user` with the same link of the client to
+confirm.
+
+A compatibility workaround is to turn off these three directives with a
+drop-in (`systemctl --user edit hypr-kdeconnect-portal.service`):
+
+```ini
+[Service]
+PrivateTmp=false
+ProtectSystem=false
+ProtectHome=false
+```
+
+This removes the backend's filesystem isolation. The other hardening options
+in the unit remain active. Then run `systemctl --user daemon-reload`, restart
+`hypr-kdeconnect-portal.service` and `xdg-desktop-portal.service`, and restart
+the client. Any one of the three directives on its own causes the
+user namespace again.
+
+## Keyboard layout
+
+The virtual keyboard uses libxkbcommon's default keymap (normally US). To
+select another layout, set the standard libxkbcommon variables in a drop-in
+for `hypr-kdeconnect-portal.service`, for example:
+
+```ini
+[Service]
+Environment=XKB_DEFAULT_LAYOUT=fr
+# Optional: Environment=XKB_DEFAULT_VARIANT=... XKB_DEFAULT_OPTIONS=...
+```
+
+Use the same layout as the compositor's keyboard configuration, then restart
+the backend.
+
 To roll back, stop `hypr-kdeconnect-portal.service`, restore the previous portal
 configuration, reload user units, and restart `xdg-desktop-portal.service`.
 The existing compositor portal and Deskflow installation can remain installed.
