@@ -9,9 +9,12 @@ ExecStart=@HKCF_SYSTEMD_COMMAND@
 Restart=on-failure
 RestartSec=1s
 NoNewPrivileges=true
-PrivateTmp=true
-ProtectSystem=strict
-ProtectHome=read-only
+# NOTE: PrivateTmp/ProtectSystem/ProtectHome intentionally not set here.
+# Each of them puts the service in its own mount/user namespace, where
+# readlink(/proc/<client-pid>/exe) fails with EACCES. The backend needs that
+# link to verify fallback callers (empty portal app id, e.g. KDE Connect on
+# Hyprland) by executable path; without it every such session is refused.
+# See docs/deskflow.md, "Native client refused with an empty app id".
 RestrictSUIDSGID=true
 RestrictAddressFamilies=AF_UNIX
 LockPersonality=true

@@ -99,7 +99,8 @@ executable path is empty and the session is refused. Compare
 `readlink /proc/<backend-pid>/ns/user` with the same link of the client to
 confirm.
 
-A compatibility workaround is to turn off these three directives with a
+The shipped unit no longer sets these three directives. For installs from
+before that change, a compatibility workaround is to turn them off with a
 drop-in (`systemctl --user edit hypr-kdeconnect-portal.service`):
 
 ```ini
