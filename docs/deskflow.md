@@ -89,8 +89,8 @@ If the journal shows `refusing RemoteDesktop session for app id ""` although
 example `/opt/Synergy/synergy-core` for Synergy 3), the backend probably could
 not read `/proc/<pid>/exe` of the client.
 
-The shipped user unit sets `PrivateTmp=`, `ProtectSystem=` and
-`ProtectHome=`. In a per-user systemd instance, each of these implicitly
+Older versions of the shipped user unit set `PrivateTmp=`, `ProtectSystem=`
+and `ProtectHome=`. In a per-user systemd instance, each of these implicitly
 enables `PrivateUsers=`, so the backend runs in its own user namespace.
 The kernel's ptrace read check for `/proc/<pid>/exe` requires the same user
 namespace (or `CAP_SYS_PTRACE` in the target's namespace), even when both

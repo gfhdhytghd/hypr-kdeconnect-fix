@@ -48,10 +48,16 @@ foreach(required
   "Type=dbus"
   "BusName=org.freedesktop.impl.portal.desktop.hypr_kdeconnect"
   "NoNewPrivileges=true"
-  "PrivateTmp=true"
   "RestrictAddressFamilies=AF_UNIX"
 )
   if(NOT systemd_service_content MATCHES "${required}")
     message(FATAL_ERROR "systemd unit missing expected hardening or bus setting: ${required}")
+  endif()
+endforeach()
+# In a user instance each of these implies PrivateUsers=, which breaks the
+# /proc/<pid>/exe check used for fallback callers (see docs/deskflow.md).
+foreach(forbidden PrivateTmp ProtectSystem ProtectHome PrivateUsers)
+  if(systemd_service_content MATCHES "(^|\n)${forbidden}=")
+    message(FATAL_ERROR "systemd unit must not set ${forbidden}=: it hides client /proc/<pid>/exe")
   endif()
 endforeach()
