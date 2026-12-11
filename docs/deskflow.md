@@ -99,9 +99,13 @@ executable path is empty and the session is refused. Compare
 `readlink /proc/<backend-pid>/ns/user` with the same link of the client to
 confirm.
 
-The shipped unit no longer sets these three directives. For installs from
-before that change, a compatibility workaround is to turn them off with a
-drop-in (`systemctl --user edit hypr-kdeconnect-portal.service`):
+The shipped unit omits these three directives. `RestrictNamespaces=true`
+blocks namespace creation and switching. `SystemCallFilter=` limits the
+backend to a subset of `@system-service` and returns `EPERM` for denied calls.
+These filters leave the backend in the user's namespace.
+
+For older installs, turn off the three filesystem directives with a drop-in
+(`systemctl --user edit hypr-kdeconnect-portal.service`):
 
 ```ini
 [Service]

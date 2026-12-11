@@ -49,8 +49,13 @@ foreach(required
   "BusName=org.freedesktop.impl.portal.desktop.hypr_kdeconnect"
   "NoNewPrivileges=true"
   "RestrictAddressFamilies=AF_UNIX"
+  "RestrictNamespaces=true"
+  # The first filter sets the default action. Require the allow list first.
+  "SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @obsolete @clock @module @reboot @swap @raw-io @debug @cpu-emulation"
+  "SystemCallErrorNumber=EPERM"
 )
-  if(NOT systemd_service_content MATCHES "${required}")
+  if(NOT systemd_service_content MATCHES "(^|\n)${required}(\n|$)")
     message(FATAL_ERROR "systemd unit missing expected hardening or bus setting: ${required}")
   endif()
 endforeach()

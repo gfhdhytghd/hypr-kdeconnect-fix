@@ -15,6 +15,12 @@ NoNewPrivileges=true
 # link to verify fallback callers (empty portal app id, e.g. KDE Connect on
 # Hyprland) by executable path; without it every such session is refused.
 # See docs/deskflow.md, "Native client refused with an empty app id".
+# Compensate for the lost filesystem isolation with seccomp filters on
+# namespace operations and system calls, keeping the caller's user namespace.
+RestrictNamespaces=true
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @obsolete @clock @module @reboot @swap @raw-io @debug @cpu-emulation
+SystemCallErrorNumber=EPERM
 RestrictSUIDSGID=true
 RestrictAddressFamilies=AF_UNIX
 LockPersonality=true

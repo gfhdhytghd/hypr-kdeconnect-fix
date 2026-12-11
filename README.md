@@ -132,6 +132,10 @@ The default build enables compiler/linker hardening on Linux, including PIE,
 RELRO/BIND_NOW, stack protector, and fortify checks when the compiler supports
 them.
 
+The systemd user unit uses `RestrictNamespaces=true` and `SystemCallFilter=`
+to limit namespace operations and system calls while preserving
+[native client verification](docs/deskflow.md#native-client-refused-with-an-empty-app-id).
+
 By default, the generated portal metadata is visible when `XDG_CURRENT_DESKTOP`
 is one of `wlroots`, `Hyprland`, `sway`, `Wayfire`, `river`, `phosh`, `niri`,
 `labwc`, or `umbriel`. If your compatible compositor uses a different desktop
